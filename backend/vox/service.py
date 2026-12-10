@@ -75,6 +75,7 @@ class Dashboard:
 
         emb = encoder.embed(clip.samples)
         out["embedding"] = encode_embedding(emb.embedding)
+        out["embedding_stats"] = embedding_stats(emb.embedding)
         timings = {"logmel_ms": round(emb.logmel_ms, 1), "encoder_ms": round(emb.encoder_ms, 1)}
 
         probe = self.probes.get((model.code, task.code))
@@ -103,6 +104,13 @@ def encode_embedding(v: np.ndarray) -> str:
     lo, hi = float(v.min()), float(v.max())
     q = np.zeros_like(v, dtype=np.uint8) if hi <= lo else np.round((v - lo) / (hi - lo) * 255).astype(np.uint8)
     return base64.b64encode(q.tobytes()).decode("ascii")
+
+
+def embedding_stats(v: np.ndarray) -> dict:
+    """Summary of the raw embedding values, which the 0–255 strip above no longer carries."""
+    v = v.astype(np.float64)
+    return {"min": round(float(v.min()), 4), "max": round(float(v.max()), 4), "mean": round(float(v.mean()), 4),
+            "std": round(float(v.std()), 4), "norm": round(float(np.linalg.norm(v)), 3)}
 
 
 def safe_join(base: Path, rel: str) -> Path:

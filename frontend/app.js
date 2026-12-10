@@ -22,7 +22,7 @@
   ];
 
   const api = { tasks: [], models: [], samples: [] };
-  const state = { task: null, model: null, clip: null, running: false, runId: 0, response: null };
+  const state = { task: null, model: null, clip: null, running: false, runId: 0, response: null, detail: null };
   const el = {
     form: $("#demo-form"), taskGrid: $("#task-grid"), modelList: $("#model-list"), run: $("#run-button"),
     compare: $("#compare"), dropzone: $("#dropzone"), fileInput: $("#file-input"), fileCard: $("#file-card"),
@@ -99,7 +99,7 @@
     const view = views.includes(location.hash.slice(1)) ? location.hash.slice(1) : "overview";
     for (const v of views) $(`#view-${v}`).hidden = v !== view;
     window.scrollTo({ top: 0 });
-    if (view === "demo") requestAnimationFrame(() => { drawFileWave(); if (state.clip) movePlayhead(el.player.currentTime); });
+    if (view === "demo") requestAnimationFrame(() => { drawFileWave(); if (state.clip) movePlayhead(el.player.currentTime); refreshDetail(true); });
     document.querySelectorAll(".tabs a").forEach((a) => {
       if (a.dataset.view === view) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
     });
@@ -217,7 +217,8 @@
     STEPS.forEach((s, i) => {
       const li = make("li");
       li.dataset.state = "waiting";
-      li.innerHTML = `<span class="step-dot"><span>${i + 1}</span>${CHECK_SVG}</span><span><span class="step-name"></span><span class="step-time"></span></span>`;
+      li.innerHTML = `<button type="button" class="step-button" aria-expanded="false" aria-controls="step-detail"><span class="step-dot"><span>${i + 1}</span>${CHECK_SVG}</span><span><span class="step-name"></span><span class="step-time"></span></span></button>`;
+      li.querySelector(".step-button").dataset.step = s.id;
       li.querySelector(".step-name").textContent = s.name;
       el.steps.append(li);
     });
@@ -230,7 +231,7 @@
       for (let o = 12; o + 8 < bytes.length;) {
         const size = bytes[o + 4] | (bytes[o + 5] << 8) | (bytes[o + 6] << 16) | (bytes[o + 7] << 24);
         if (txt(o, 4) === "fmt ") {
-          return { kind: "WAV", channels: bytes[o + 10] | (bytes[o + 11] << 8),
+          return { kind: "WAV", offset: o, channels: bytes[o + 10] | (bytes[o + 11] << 8),
                    rate: (bytes[o + 12] | (bytes[o + 13] << 8) | (bytes[o + 14] << 16) | (bytes[o + 15] << 24)) >>> 0 };
         }
         o += 8 + size + (size & 1);
@@ -244,7 +245,7 @@
         const version = (bytes[o + 1] >> 3) & 3, rateIdx = (bytes[o + 2] >> 2) & 3;
         const table = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] }[version];
         if (!table || rateIdx === 3) continue;
-        return { kind: "MP3", rate: table[rateIdx], channels: ((bytes[o + 3] >> 6) & 3) === 3 ? 1 : 2 };
+        return { kind: "MP3", offset: o, id3: txt(0, 3) === "ID3", rate: table[rateIdx], channels: ((bytes[o + 3] >> 6) & 3) === 3 ? 1 : 2 };
       }
     }
     return { kind: "MP3" };
@@ -257,12 +258,16 @@
     const ext = (file.name.split(".").pop() || "").toLowerCase();
     if (!["wav", "mp3"].includes(ext)) return showError("Unsupported file format. Please use WAV or MP3.");
     if (file.size > MAX_BYTES) return showError("File too large (maximum 10 MB).");
-    let buffer, format, mel;
+    let buffer, format, mel, mono, head, frame = null;
     try {
       const bytes = await file.arrayBuffer();
-      format = sniffFormat(new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 1 << 16)));
+      const view = new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 1 << 16));
+      format = sniffFormat(view);
+      head = Array.from(view.slice(0, 12));                      // copied now: decoding detaches the buffer
+      if (format.kind === "MP3" && format.offset != null) frame = { offset: format.offset, bytes: Array.from(view.slice(format.offset, format.offset + 4)) };
       buffer = await DSP.decode(bytes);
-      mel = DSP.logMel(await DSP.toMono16k(buffer, WINDOW_SECONDS));
+      mono = await DSP.toMono16k(buffer, WINDOW_SECONDS);
+      mel = DSP.logMel(mono);
     } catch {
       return showError("The file could not be read.");
     }
@@ -271,6 +276,7 @@
       file, sample, name: file.name, ext: format.kind || ext.toUpperCase(), bytes: file.size, duration: buffer.duration, buffer,
       channels: format.channels || buffer.numberOfChannels, rate: format.rate || buffer.sampleRate,
       mel, melImage: DSP.melImage(mel), url: URL.createObjectURL(file),
+      mono, head, frame, fileExt: ext, cache: {},
     };
     showFileCard();
     if (buffer.duration > WINDOW_SECONDS) el.note.textContent = "Only the first 6 s will be analyzed.";
@@ -461,9 +467,11 @@
     if (id !== state.runId) throw new Error("cancelled");
   }
 
-  function drawEmbedding(b64) {
-    const bytes = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
-    const { ctx, w, h } = fitCanvas($("#embed-canvas"));
+  const embeddingBytes = (b64) => Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
+
+  function drawEmbedding(b64, canvas = $("#embed-canvas")) {
+    const bytes = embeddingBytes(b64);
+    const { ctx, w, h } = fitCanvas(canvas);
     const img = make("canvas", { width: bytes.length, height: 1 });
     const ictx = img.getContext("2d"), data = ictx.createImageData(bytes.length, 1);
     bytes.forEach((v, i) => data.data.set([...DSP.colour(0.08 + 0.84 * (v / 255)), 255], i * 4));
@@ -589,8 +597,517 @@
     announce(a.status === "ok" ? `Prediction ready. ${a.top[0].label}, ${pct(a.top[0].probability)}.` : a.message);
   }
 
+  // ---------- step inspector ----------
+  // Opened by clicking a step. It only reads the clip and the server's response: it never pauses,
+  // cancels or reorders the run, and the run never opens it.
+  const stepIndex = (id) => STEPS.findIndex((s) => s.id === id);
+  const stepState = (id) => el.steps.children[stepIndex(id)]?.dataset.state || "waiting";
+  const stepDone = (id) => stepState(id) === "done";
+  const num = (n) => Math.round(n).toLocaleString("en-US");
+  const kHz = (r) => `${(r / 1000).toFixed(r % 1000 ? 1 : 0)} kHz`;
+  const fmtHz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 0 : 1)} kHz` : `${Math.round(f)} Hz`);
+  const dbfs = (v) => (v > 1e-6 ? `${(20 * Math.log10(v)).toFixed(1)} dBFS` : "silent");
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const PENDING = "After this step runs";
+  let detailKey = "", playToken = 0;
+
+  // rows: [label, value]; value null/undefined = not available yet, false = leave the row out.
+  function facts(rows) {
+    const dl = make("dl", { className: "detail-facts" });
+    for (const [k, v] of rows) {
+      if (v === false) continue;
+      const dd = make("dd", { textContent: v ?? PENDING });
+      if (v == null) dd.className = "is-pending";
+      dl.append(make("dt", { textContent: k }), dd);
+    }
+    return dl;
+  }
+  const para = (text, className = "detail-text") => make("p", { className, textContent: text });
+  const pendingBox = (text) => make("p", { className: "detail-pending", textContent: text });
+  const block = (className, ...kids) => { const d = make("div", { className }); d.append(...kids); return d; };
+  const figCaption = (text) => make("p", { className: "detail-caption", textContent: text });
+  function legend(items) {
+    const p = make("p", { className: "detail-legend" });
+    for (const [cls, text] of items) { const s = make("span"); s.append(make("i", { className: cls }), text); p.append(s); }
+    return p;
+  }
+  const serverPart = (id) => (stepDone(id) && state.response ? primary() : null);
+
+  function syncStepButtons() {
+    el.steps.querySelectorAll(".step-button").forEach((b) => b.setAttribute("aria-expanded", String(b.dataset.step === state.detail)));
+  }
+
+  function openDetail(id) {
+    state.detail = id;
+    const panel = $("#step-detail");
+    panel.hidden = false;
+    refreshDetail(true);
+    animate($("#detail-body"), [{ opacity: 0, transform: "translateY(6px)" }, { opacity: 1, transform: "none" }], { duration: 240, easing: EASE_OUT });
+    panel.scrollIntoView({ block: "nearest", behavior: reducedMotion.matches ? "auto" : "smooth" });
+  }
+
+  function closeDetail(returnFocus = false) {
+    const panel = $("#step-detail"), id = state.detail;
+    const hadFocus = panel.contains(document.activeElement);
+    state.detail = null; detailKey = "";
+    panel.hidden = true;
+    $("#detail-body").innerHTML = "";
+    syncStepButtons();
+    if (id && (returnFocus || hadFocus)) el.steps.querySelector(`[data-step="${id}"]`)?.focus();
+  }
+
+  function kicker(id, st) {
+    if (st === "done") { const t = stepTime(id); return t ? `took ${t} on the server` : "done"; }
+    if (st === "active") return "running now";
+    return state.running ? "coming up in this run" : "not run yet: run a prediction to see the server’s part";
+  }
+
+  // Re-renders the open step when something it shows has changed (or always, with force).
+  function refreshDetail(force = false) {
+    syncStepButtons();
+    const id = state.detail;
+    if (!id || !state.clip) return;
+    const i = stepIndex(id), st = stepState(id);
+    $("#detail-title").textContent = STEPS[i].name;
+    $("#detail-kicker").textContent = `Step ${i + 1} of ${STEPS.length} · ${kicker(id, st)}`;
+    if ($("#view-demo").hidden) { detailKey = ""; return; }   // canvases need a laid-out page
+    const key = `${id}|${st === "done"}|${state.clip.url}|${state.runId}`;
+    if (!force && key === detailKey) return;
+    detailKey = key;
+    const body = $("#detail-body");
+    body.innerHTML = "";
+    details[id](body);
+  }
+
+  // ---- drawing helpers for the inspector ----
+  function channelLevels(buffer, seconds) {
+    const n = Math.min(buffer.length, Math.round(seconds * buffer.sampleRate));
+    return Array.from({ length: buffer.numberOfChannels }, (_, c) => {
+      const d = buffer.getChannelData(c);
+      let peak = 0, sum = 0;
+      for (let i = 0; i < n; i++) { const v = d[i]; sum += v * v; if (Math.abs(v) > peak) peak = Math.abs(v); }
+      return { peak, rms: Math.sqrt(sum / Math.max(1, n)) };
+    });
+  }
+
+  // 2 ms (32 samples at 16 kHz) around the loudest sample of the analysed window.
+  function loudestExcerpt(mono, seconds) {
+    const n = Math.min(mono.length, Math.round(seconds * DSP.SR)), len = 32;
+    let best = 0;
+    for (let i = 0; i < n; i++) if (Math.abs(mono[i]) > Math.abs(mono[best])) best = i;
+    return { start: clamp(best - len / 2, 0, Math.max(0, n - len)), len };
+  }
+
+  function drawResample(canvas, c, ex) {
+    const { ctx, w, h, dpr } = fitCanvas(canvas);
+    const b = c.buffer, sr = b.sampleRate, t0 = ex.start / DSP.SR, t1 = (ex.start + ex.len - 1) / DSP.SR;
+    const chans = Array.from({ length: b.numberOfChannels }, (_, k) => b.getChannelData(k));
+    const line = [];
+    for (let s = Math.floor(t0 * sr); s <= Math.ceil(t1 * sr) && s < b.length; s++) {
+      let v = 0;
+      for (const ch of chans) v += ch[s];
+      line.push([s / sr, v / chans.length]);
+    }
+    const dots = Array.from({ length: ex.len }, (_, k) => [(ex.start + k) / DSP.SR, c.mono[ex.start + k] || 0]);
+    let lo = Infinity, hi = -Infinity;
+    for (const [, v] of line.concat(dots)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    const span = Math.max(hi - lo, 1e-4), pad = 14 * dpr;
+    const X = (t) => pad + ((t - t0) / (t1 - t0 || 1)) * (w - 2 * pad), Y = (v) => h - pad - ((v - lo) / span) * (h - 2 * pad);
+    const base = clamp(Y(0), pad / 2, h - pad / 2);
+    ctx.strokeStyle = "#E4DEDC"; ctx.lineWidth = dpr;
+    ctx.beginPath(); ctx.moveTo(0, base); ctx.lineTo(w, base); ctx.stroke();
+    for (const [t, v] of dots) {
+      ctx.strokeStyle = "rgb(110 29 29 / 0.25)"; ctx.lineWidth = dpr;
+      ctx.beginPath(); ctx.moveTo(X(t), base); ctx.lineTo(X(t), Y(v)); ctx.stroke();
+    }
+    ctx.strokeStyle = "#C9A39B"; ctx.lineWidth = dpr; ctx.beginPath();
+    line.forEach(([t, v], i) => (i ? ctx.lineTo(X(t), Y(v)) : ctx.moveTo(X(t), Y(v))));
+    ctx.stroke();
+    ctx.fillStyle = "#B08A82";
+    for (const [t, v] of line) { ctx.beginPath(); ctx.arc(X(t), Y(v), 2 * dpr, 0, 2 * Math.PI); ctx.fill(); }
+    for (const [t, v] of dots) {
+      ctx.fillStyle = "#6E1D1D"; ctx.beginPath(); ctx.arc(X(t), Y(v), 3.2 * dpr, 0, 2 * Math.PI); ctx.fill();
+    }
+  }
+
+  function melRange(c) {
+    if (!c.cache.melRange) {
+      const s = Float32Array.from(c.mel).sort();
+      c.cache.melRange = [s[Math.floor((s.length - 1) * 0.03)], s[Math.floor((s.length - 1) * 0.997)]];
+    }
+    return c.cache.melRange;
+  }
+
+  function drawPatches(canvas, image) {
+    const { ctx, w, h, dpr } = fitCanvas(canvas);
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(image, 0, 0, w, h);
+    ctx.strokeStyle = "rgb(255 255 255 / 0.85)"; ctx.lineWidth = dpr;
+    ctx.beginPath();
+    for (let i = 1; i < 38; i++) { const x = Math.round((i * w) / 38) + 0.5; ctx.moveTo(x, 0); ctx.lineTo(x, h); }
+    for (let j = 1; j < 5; j++) { const y = Math.round((j * h) / 5) + 0.5; ctx.moveTo(0, y); ctx.lineTo(w, y); }
+    ctx.stroke();
+  }
+
+  // The quantised levels (0–255) between which the middle 98% of the embedding values lie.
+  function middleRange(bytes) {
+    const s = Uint8Array.from(bytes).sort();
+    const lo = s[Math.floor((s.length - 1) * 0.01)], hi = s[Math.floor((s.length - 1) * 0.99)];
+    return [lo, Math.max(hi, lo + 1)];
+  }
+
+  // M2D concatenates the 5 frequency-row features (5 × 768); row 0 (lowest bands) is drawn at the bottom.
+  // Colours span the middle 98% of the values, so a few outliers do not wash out the rest.
+  function drawEmbeddingRows(canvas, bytes) {
+    const [qlo, qhi] = middleRange(bytes);
+    const { ctx, w, h } = fitCanvas(canvas);
+    const img = make("canvas", { width: 768, height: 5 });
+    const ictx = img.getContext("2d"), data = ictx.createImageData(768, 5);
+    bytes.forEach((v, i) => {
+      const row = 4 - Math.floor(i / 768), col = i % 768;
+      data.data.set([...DSP.colour(0.08 + 0.84 * clamp((v - qlo) / (qhi - qlo), 0, 1)), 255], (row * 768 + col) * 4);
+    });
+    ictx.putImageData(data, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(img, 0, 0, w, h);
+  }
+
+  function drawHistogram(canvas, bytes, [qlo, qhi], bins = 48) {
+    const { ctx, w, h, dpr } = fitCanvas(canvas);
+    const counts = new Array(bins).fill(0);
+    bytes.forEach((v) => { if (v >= qlo && v <= qhi) counts[Math.min(bins - 1, Math.floor(((v - qlo) / (qhi - qlo + 1)) * bins))]++; });
+    const max = Math.max(...counts), gap = dpr, bw = (w - gap * (bins - 1)) / bins;
+    ctx.fillStyle = "#B08A82";
+    counts.forEach((n, i) => {
+      const bh = n ? Math.max(2 * dpr, (n / max) * (h - 2 * dpr)) : 0;
+      ctx.beginPath(); ctx.roundRect(i * (bw + gap), h - bh, bw, bh, [2 * dpr, 2 * dpr, 0, 0]); ctx.fill();
+    });
+  }
+
+  // Bars in the given order; hover index highlighted; optional dashed threshold (values are 0–1).
+  function drawScoreChart(canvas, values, { hover = -1, threshold = null, top = 1 } = {}) {
+    const { ctx, w, h, dpr } = fitCanvas(canvas);
+    const best = values.indexOf(Math.max(...values)), gap = values.length > 60 ? 0 : dpr;
+    const bw = (w - gap * (values.length - 1)) / values.length, H = h - 4 * dpr;
+    values.forEach((v, i) => {
+      const bh = Math.max(1.5 * dpr, (v / top) * H);
+      ctx.fillStyle = i === hover ? "#2A1F1D" : i === best ? "#6E1D1D" : "#C9A39B";
+      ctx.fillRect(i * (bw + gap), h - bh, Math.max(1, bw), bh);
+    });
+    if (threshold != null) {
+      const y = h - (threshold / top) * H;
+      ctx.strokeStyle = "#5E4B46"; ctx.lineWidth = 1.5 * dpr; ctx.setLineDash([5 * dpr, 4 * dpr]);
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); ctx.setLineDash([]);
+    }
+  }
+
+  function playWindow(button) {
+    const c = state.clip, end = Math.min(WINDOW_SECONDS, c.duration), token = ++playToken;
+    el.player.currentTime = 0;
+    el.player.play();
+    button.textContent = "Playing the analysed part…";
+    const done = () => { if (token === playToken) button.textContent = "Play the part the model hears"; };
+    const watch = () => {
+      if (token !== playToken || el.player.paused) return done();
+      if (el.player.currentTime >= end - 0.02) { el.player.pause(); return done(); }
+      requestAnimationFrame(watch);
+    };
+    el.player.addEventListener("seeking", () => { if (token === playToken) { playToken++; button.textContent = "Play the part the model hears"; } }, { once: true });
+    requestAnimationFrame(watch);
+  }
+
+  // ---- one renderer per step; each builds the panel from the viewer's own clip ----
+  const details = {
+    check(body) {
+      const c = state.clip;
+      const keys = c.ext === "WAV" ? [[0, 4, "RIFF"], [8, 12, "WAVE"]] : c.frame?.offset === 0 ? [[0, 2, "frame sync"]] : txtHead(c).startsWith("ID3") ? [[0, 3, "ID3 tag"]] : [];
+      const strips = [hexStrip(c.head, 0, keys)];
+      let caption = c.ext === "WAV" ? "The first 12 bytes: a WAV file starts with “RIFF”, its size, then “WAVE”."
+        : "The first 12 bytes of the file.";
+      if (c.ext === "MP3" && c.frame) {
+        caption = c.frame.offset === 0 ? "MP3 audio starts right away with an MPEG frame header (sync bits FF Ex)."
+          : `The file starts with an ID3 tag (title, artist…); the first MPEG audio frame header follows at byte ${num(c.frame.offset)}.`;
+        if (c.frame.offset > 0) strips.push(hexStrip(c.frame.bytes, c.frame.offset, [[c.frame.offset, c.frame.offset + 2, "frame sync"]]));
+      }
+      const meter = block("detail-meter", make("div", { className: "meter-fill" }));
+      meter.firstChild.style.width = `${Math.max(0.6, (c.bytes / MAX_BYTES) * 100)}%`;
+      const fig = block("detail-figure", ...strips, figCaption(caption), make("p", { className: "detail-label", textContent: `Size: ${fmtSize(c.bytes)} of the 10 MB limit` }), meter);
+      body.append(block("detail-grid", fig, facts([
+        ["File", c.name],
+        ["Extension", `.${c.fileExt}: allowed (WAV or MP3)`],
+        ["Contents", c.ext === "WAV" ? "WAV (RIFF/WAVE header found)" : c.frame ? `MP3 (MPEG audio frame at byte ${num(c.frame.offset)})` : "MP3"],
+        ["Size", `${fmtSize(c.bytes)}, ${pct(c.bytes / MAX_BYTES)} of the limit`],
+        ["Decodes", `Yes: ${c.duration.toFixed(2)} s of audio`],
+        ["Audio", `${kHz(c.rate)}, ${c.channels > 1 ? `${c.channels} channels (stereo)` : "1 channel (mono)"}`],
+      ])));
+      body.append(para("Before anything is uploaded, the browser checks the extension, the size and that the audio actually decodes. The server repeats every check on its own copy of the file, because a browser check can be bypassed."));
+    },
+
+    decode(body) {
+      const c = state.clip, seconds = Math.min(c.duration, WINDOW_SECONDS), stereo = c.channels > 1 && c.buffer.numberOfChannels > 1;
+      const levels = (c.cache.levels ||= channelLevels(c.buffer, seconds));
+      const ex = (c.cache.excerpt ||= loudestExcerpt(c.mono, seconds));
+      const canvas = make("canvas", { className: "detail-canvas resample-canvas" });
+      canvas.setAttribute("aria-hidden", "true");
+      const at = (ex.start / DSP.SR).toFixed(2), perMs = (r) => num((r * 2) / 1000);
+      body.append(block("detail-grid",
+        block("detail-figure", canvas,
+          legend([["key-line", `Decoded audio (${kHz(c.buffer.sampleRate)} samples)`], ["key-dot", "16 kHz samples the model gets"]]),
+          figCaption(`2 ms around the loudest moment (${at} s): ${perMs(c.rate)} samples at ${kHz(c.rate)} become ${perMs(DSP.SR)} at 16 kHz.`)),
+        facts([
+          ["From", `${kHz(c.rate)} ${stereo ? "stereo" : "mono"}`],
+          ["To", "16 kHz mono"],
+          ["Resampling", `16,000 / ${num(c.rate)} = ${(DSP.SR / c.rate).toFixed(3)} of the samples`],
+          ["Samples", `${num(c.rate * seconds)} per channel → ${num(DSP.SR * seconds)}`],
+          ["Channels", stereo ? "Left and right averaged: (L + R) / 2" : "Already mono, kept as is"],
+          ...levels.slice(0, 2).map((l, k) => [stereo ? (k ? "Right level" : "Left level") : "Level", `peak ${dbfs(l.peak)}, RMS ${dbfs(l.rms)}`]),
+          ["Server decode", serverPart("decode") ? fmtMs(state.response.input.decode_ms) : null],
+        ])));
+      body.append(para("The file is decoded to raw samples, the channels are averaged to mono, and the audio is resampled to 16 kHz, the rate M2D was trained on. Above 8 kHz is lost, which is fine: the model only looks up to 8 kHz. The plot is the browser’s own decode; the server does the same with soundfile and torchaudio."));
+      drawResample(canvas, c, ex);
+    },
+
+    window(body) {
+      const c = state.clip, long = c.duration > WINDOW_SECONDS, frac = Math.min(1, WINDOW_SECONDS / c.duration);
+      const canvas = make("canvas", { className: "detail-canvas window-canvas" });
+      canvas.setAttribute("aria-hidden", "true");
+      const track = block("window-wave", canvas);
+      if (!long) canvas.style.width = `${(c.duration / WINDOW_SECONDS) * 100}%`;
+      const bar = make("div", { className: "window-bar" });
+      const kept = make("span", { className: "seg-kept" }), rest = make("span", { className: long ? "seg-dropped" : "seg-padded" });
+      kept.style.flexGrow = String(long ? WINDOW_SECONDS : c.duration);
+      rest.style.flexGrow = String(long ? c.duration - WINDOW_SECONDS : WINDOW_SECONDS - c.duration);
+      bar.append(kept, rest);
+      const zoom = make("canvas", { className: "detail-canvas window-zoom" });
+      zoom.setAttribute("aria-hidden", "true");
+      const play = make("button", { type: "button", className: "button button-secondary detail-play", textContent: "Play the part the model hears" });
+      play.addEventListener("click", () => playWindow(play));
+      const inp = serverPart("window") ? state.response.input : null;
+      body.append(block("detail-grid",
+        block("detail-figure", track, bar,
+          legend(long ? [["key-kept", "Kept: 0–6.08 s"], ["key-dropped", `Dropped: ${(c.duration - WINDOW_SECONDS).toFixed(2)} s`]]
+                      : [["key-kept", `Your clip: ${c.duration.toFixed(2)} s`], ["key-padded", `Silence added: ${(WINDOW_SECONDS - c.duration).toFixed(2)} s`]]),
+          ...(long ? [make("p", { className: "detail-label", textContent: "Zoomed in: the 6.08 s that are kept" }), zoom] : []),
+          play),
+        facts([
+          ["Clip length", `${c.duration.toFixed(2)} s (${fmtTime(c.duration)})`],
+          ["Kept", long ? `0–6.08 s, ${pct(frac)} of the clip` : `All ${c.duration.toFixed(2)} s`],
+          long ? ["Dropped", `${(c.duration - WINDOW_SECONDS).toFixed(2)} s after 6.08 s`]
+               : ["Padded", `${(WINDOW_SECONDS - c.duration).toFixed(2)} s of silence (${num((WINDOW_SECONDS - c.duration) * DSP.SR)} zero samples)`],
+          ["Model input", "97,280 samples at 16 kHz"],
+          ["Frames", "608 frames of 10 ms"],
+          ["Server", inp ? `${inp.analyzed_s.toFixed(2)} s analysed${inp.padded ? ", padded to 6.08 s" : ""}` : null],
+        ])));
+      body.append(para("M2D reads one fixed window of 6.08 s. Longer clips are cut after it; shorter ones are padded with silence, so the model always gets exactly 97,280 samples."));
+      drawWave(canvas, c.buffer, { colourA: "#6E1D1D", colourB: "#CDBFBA", split: frac, bar: 2, gap: 1 });
+      if (long) drawWave(zoom, c.buffer, { seconds: WINDOW_SECONDS, colourA: "#6E1D1D", bar: 2, gap: 1 });
+    },
+
+    logmel(body) {
+      const c = state.clip, F = DSP.FRAMES, M = DSP.MELS, centres = (c.cache.centres ||= DSP.melCentres());
+      const [lo, hi] = melRange(c);
+      const big = make("canvas", { className: "mel-big", tabIndex: 0 });
+      big.setAttribute("role", "img");
+      big.setAttribute("aria-label", "Spectrogram of the analysed window. Arrow keys move the cursor.");
+      const profile = make("canvas", { className: "mel-profile" });
+      profile.setAttribute("aria-hidden", "true");
+      const yAxis = make("div", { className: "mel-y" });
+      const tick = (text, frac) => { const s = make("span", { textContent: text }); s.style.bottom = `${frac * 100}%`; yAxis.append(s); };
+      tick("50 Hz", 0); tick("8 kHz", 1);
+      for (const f of [250, 1000, 4000]) {
+        const m = centres.findIndex((x) => x >= f);
+        tick(fmtHz(f), (m + 0.5) / M);
+      }
+      const xAxis = make("div", { className: "mel-x" });
+      for (const t of ["0 s", "2 s", "4 s", "6.08 s"]) xAxis.append(make("span", { textContent: t }));
+      const readout = make("p", { className: "mel-readout" });
+      const plot = block("mel-inspect", yAxis, block("mel-plot", big), profile, make("span"), xAxis);
+
+      // start on the loudest column (most mel power, not the sum of logs, which favours broadband clicks)
+      let frame = 0, band = 0, best = -Infinity;
+      for (let t = 0; t < F; t++) { let s = 0; for (let m = 0; m < M; m++) s += Math.exp(c.mel[m * F + t]); if (s > best) { best = s; frame = t; } }
+      for (let m = 0; m < M; m++) if (c.mel[m * F + frame] > c.mel[band * F + frame]) band = m;
+      const loudFrame = frame, loudBand = band;
+
+      const r = serverPart("logmel");
+      body.append(block("detail-grid detail-grid-wide",
+        block("detail-figure", plot, readout,
+          figCaption("Hover or tap the spectrogram (or use the arrow keys); the bars on the right are the 80 bands of the selected column.")),
+        facts([
+          ["Analysis window", "25 ms Hann (400 samples)"],
+          ["Hop", "10 ms (160 samples)"],
+          ["FFT", "512 points → 257 frequency bins"],
+          ["Mel filters", "80 bands, 50 Hz – 8 kHz"],
+          ["Output", "80 × 608 = 48,640 values"],
+          ["Loudest column", `${(loudFrame * 0.01).toFixed(2)} s, strongest near ${fmtHz(centres[loudBand])}`],
+          ["Server time", r ? fmtMs(r.timings?.logmel_ms) : null],
+        ])));
+      body.append(para("Each column is a 25-ms slice of your clip, taken every 10 ms; each row is the energy in one mel band. Mel bands are spaced the way we hear pitch: narrow at low frequencies, wide at high ones. This picture is computed in your browser with M2D’s settings; the server computes its own copy, normalised the way M2D expects, and that is what the model sees."));
+
+      const draw = () => {
+        const { ctx, w, h, dpr } = fitCanvas(big);
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(c.melImage, 0, 0, w, h);
+        const x = ((frame + 0.5) / F) * w, y = h - ((band + 0.5) / M) * h;
+        ctx.strokeStyle = "rgb(42 31 29 / 0.7)"; ctx.lineWidth = dpr;
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+        ctx.strokeStyle = "#fff"; ctx.lineWidth = 2 * dpr;
+        ctx.beginPath(); ctx.arc(x, y, 5 * dpr, 0, 2 * Math.PI); ctx.stroke();
+        const p = fitCanvas(profile), bh = p.h / M;
+        for (let m = 0; m < M; m++) {
+          const v = clamp((c.mel[m * F + frame] - lo) / (hi - lo), 0, 1);
+          p.ctx.fillStyle = m === band ? "#2A1F1D" : `rgb(${DSP.colour(0.25 + 0.65 * v).join(" ")})`;
+          p.ctx.fillRect(0, p.h - (m + 1) * bh, Math.max(1, v * p.w), Math.max(1, bh - (bh > 3 ? 1 : 0)));
+        }
+        const v = c.mel[band * F + frame];
+        readout.textContent = `${(frame * 0.01).toFixed(2)} s · band ${band + 1} of 80, centred at ${fmtHz(centres[band])} · ${(v * 10 / Math.LN10).toFixed(1)} dB (relative)`;
+      };
+      const pick = (e) => {
+        const rect = big.getBoundingClientRect();
+        frame = clamp(Math.floor(((e.clientX - rect.left) / rect.width) * F), 0, F - 1);
+        band = clamp(M - 1 - Math.floor(((e.clientY - rect.top) / rect.height) * M), 0, M - 1);
+        draw();
+      };
+      big.addEventListener("pointermove", pick);
+      big.addEventListener("pointerdown", pick);
+      big.addEventListener("keydown", (e) => {
+        const step = e.shiftKey ? 10 : 1;
+        const moves = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }[e.key];
+        if (!moves) return;
+        e.preventDefault();
+        frame = clamp(frame + moves[0], 0, F - 1); band = clamp(band + moves[1], 0, M - 1);
+        draw();
+      });
+      draw();
+    },
+
+    encoder(body) {
+      const c = state.clip, r = serverPart("encoder");
+      const patches = make("canvas", { className: "detail-canvas patch-canvas" });
+      patches.setAttribute("aria-hidden", "true");
+      const fig = block("detail-figure", patches, figCaption("80 × 608 log-mel cut into 5 × 38 = 190 patches of 16 × 16"));
+      const embedded = r ? state.response.results.filter((x) => x.embedding) : [];
+      const draws = [];
+      if (embedded.length) {
+        for (const x of embedded) {
+          const strip = make("canvas", { className: "detail-canvas embed-rows" });
+          strip.setAttribute("aria-hidden", "true");
+          fig.append(make("p", { className: "detail-label", textContent: embedded.length > 1 ? `Embedding: ${x.display_name}` : "The clip embedding: 5 frequency rows × 768 features" }), strip);
+          draws.push(() => drawEmbeddingRows(strip, embeddingBytes(x.embedding)));
+        }
+        const hist = make("canvas", { className: "detail-canvas embed-hist" });
+        hist.setAttribute("aria-hidden", "true");
+        const st = r.embedding_stats, bytes = embeddingBytes(r.embedding), range = middleRange(bytes);
+        const value = (q) => (st ? (st.min + (q / 255) * (st.max - st.min)).toFixed(2) : String(q));
+        const axis = make("p", { className: "hist-axis" });
+        axis.append(make("span", { textContent: value(range[0]) }), make("span", { textContent: "value" }), make("span", { textContent: value(range[1]) }));
+        fig.append(make("p", { className: "detail-label", textContent: "How the 3,840 values are spread (middle 98%; colours above use the same range)" }), hist, axis);
+        draws.push(() => drawHistogram(hist, bytes, range));
+      } else {
+        fig.append(pendingBox(r && r.status === "model_unavailable" ? r.message : "The embedding appears here once the server has run the encoder on your clip."));
+      }
+      const st = r?.embedding_stats;
+      body.append(block("detail-grid", fig, facts([
+        ["Input", "80 mel bands × 608 frames"],
+        ["Patches", "190 of 16 × 16 (5 frequency rows × 38 time steps)"],
+        ["Encoder", "Vision Transformer (ViT-Base, 12 layers), weights frozen"],
+        ["Output", "38 time steps × 3,840 features (5 rows × 768)"],
+        ["Pooling", "Average over the 38 time steps → 3,840 values"],
+        ["Device", r ? r.device : null],
+        ["Encoder time", r ? fmtMs(r.timings?.encoder_ms) : null],
+        ["Embedding", r ? false : null],
+        ["Value range", st ? `${st.min.toFixed(2)} to ${st.max.toFixed(2)}` : false],
+        ["Mean ± std", st ? `${st.mean.toFixed(3)} ± ${st.std.toFixed(3)}` : false],
+        ["Length (L2 norm)", st ? st.norm.toFixed(1) : false],
+      ])));
+      body.append(para("Each patch becomes a token; the transformer lets every patch look at every other one and outputs a 768-value feature per patch. M2D joins the 5 frequency rows of each time step into 3,840 features and averages over time, giving one fixed-length description of your clip. “Frozen” means the weights were fixed after pre-training; your clip does not change them."));
+      drawPatches(patches, c.melImage);
+      draws.forEach((f) => f());
+    },
+
+    probe(body) {
+      const r = serverPart("probe"), t = task(state.task);
+      const formula = make("p", { className: "detail-formula" });
+      formula.innerHTML = t?.multi_label
+        ? "x̂ = (x − μ) / σ &nbsp;→&nbsp; z = W x̂ + b &nbsp;→&nbsp; p<sub>k</sub> = sigmoid(z<sub>k</sub>) for each tag"
+        : "x̂ = (x − μ) / σ &nbsp;→&nbsp; z = W x̂ + b &nbsp;→&nbsp; p = softmax(z)";
+      const explain = para(`A linear probe is one layer: it standardises the 3,840 embedding values with the mean and spread seen in training, multiplies them by one weight per class and value, and turns the result into ${t?.multi_label ? "an independent probability per tag (several tags can be on at once)" : "probabilities that add up to 100%"}. It was trained on ${t ? `${t.dataset}` : "the task’s dataset"} with the encoder frozen, so it shows how much of the task the embedding already carries.`);
+      if (!r || r.status !== "ok") {
+        const fig = block("detail-figure", formula,
+          pendingBox(!r ? "The scores appear here once the server has run the probe on your clip." : r.message));
+        body.append(block("detail-grid", fig, facts([
+          ["Task", t ? `${t.name} (${t.dataset})` : "–"],
+          ["Classifier", r ? "Not available for this model and task" : null],
+          ["Probe time", r ? false : null],
+        ])), explain);
+        return;
+      }
+      const n = r.scores.length, label = (l) => (t.code === "pitch" ? pitchCells(l).slice(0, 2).join(", ") : l);
+      const fig = block("detail-figure", formula);
+      if (n <= 16) {
+        const order = r.scores.map((p, i) => [p, i]).sort((a, b) => b[0] - a[0]);
+        const tbl = bars(`All ${n} scores`, [t.name, "Probability"]);
+        order.forEach(([p, i], k) => {
+          const row = barRow(label(r.labels[i]), p, t.multi_label ? p >= r.threshold : k === 0);
+          if (t.multi_label) { const l = make("div", { className: "threshold" }); l.style.left = `${r.threshold * 100}%`; row.querySelector(".bar-track").append(l); }
+          tbl.tBodies[0].append(row);
+        });
+        fig.append(make("p", { className: "detail-label", textContent: `All ${n} ${t.multi_label ? "tags" : "classes"}, highest first` }), tbl);
+      } else {
+        const sorted = t.code !== "pitch", idx = r.scores.map((_, i) => i);
+        if (sorted) idx.sort((a, b) => r.scores[b] - r.scores[a]);
+        const vals = idx.map((i) => r.scores[i]), top = t.multi_label ? 1 : Math.max(...vals);
+        const chart = make("canvas", { className: "detail-canvas score-canvas" });
+        chart.setAttribute("aria-hidden", "true");
+        const read = make("p", { className: "mel-readout" });
+        const show = (k) => {
+          drawScoreChart(chart, vals, { hover: k, threshold: t.multi_label ? r.threshold : null, top });
+          const i = idx[k >= 0 ? k : 0];
+          read.textContent = `${label(r.labels[i])}: ${pct(r.scores[i])}${k < 0 ? " (highest)" : ""}`;
+        };
+        chart.addEventListener("pointermove", (e) => {
+          const rect = chart.getBoundingClientRect();
+          show(clamp(Math.floor(((e.clientX - rect.left) / rect.width) * n), 0, n - 1));
+        });
+        chart.addEventListener("pointerleave", () => show(-1));
+        fig.append(make("p", { className: "detail-label", textContent: `All ${n} ${t.multi_label ? "tags" : "classes"}, ${sorted ? "highest first" : "in MIDI order"}${t.multi_label ? "; dashed line = threshold" : ""}` }), chart, read);
+        body.append(block("detail-grid", fig, probeFacts(r, t, n)), explain);
+        show(-1);
+        return;
+      }
+      body.append(block("detail-grid", fig, probeFacts(r, t, n)), explain);
+    },
+  };
+
+  function probeFacts(r, t, n) {
+    return facts([
+      ["Task", `${t.name} (${t.dataset})`],
+      [t.multi_label ? "Tags" : "Classes", num(n)],
+      ["Weights", `${num(n)} × 3,840 + ${num(n)} = ${num(n * 3841)} numbers`],
+      ["Output", t.multi_label ? `Sigmoid per tag, on above ${r.threshold}` : "Softmax: scores add up to 100%"],
+      ["Top prediction", `${t.code === "pitch" ? pitchCells(r.top[0].label).slice(0, 2).join(", ") : r.top[0].label}, ${pct(r.top[0].probability)}`],
+      t.multi_label ? ["Tags on", r.above_threshold.length ? r.above_threshold.join(", ") : "None above the threshold"] : ["Runner-up", r.top[1] ? `${r.top[1].label}, ${pct(r.top[1].probability)}` : false],
+      ["Probe time", fmtMs(r.timings?.probe_ms)],
+    ]);
+  }
+
+  const txtHead = (c) => String.fromCharCode(...c.head);
+  function hexStrip(bytes, offset, keys) {
+    const strip = make("div", { className: "hex-strip" });
+    bytes.forEach((b, k) => {
+      const at = offset + k, key = keys.find(([a, z]) => at >= a && at < z);
+      const cell = make("span", { className: `hex-cell${key ? " is-key" : ""}` });
+      cell.append(make("span", { className: "hex-byte", textContent: b.toString(16).toUpperCase().padStart(2, "0") }),
+                  make("span", { className: "hex-char", textContent: b >= 32 && b < 127 ? String.fromCharCode(b) : "·" }));
+      if (key && at === key[0]) cell.title = key[2];
+      strip.append(cell);
+    });
+    if (offset) strip.prepend(make("span", { className: "hex-offset", textContent: `byte ${num(offset)}` }));
+    return strip;
+  }
+
   // ---------- run / reset ----------
-  const setStep = (i, s) => { el.steps.children[i].dataset.state = s; };
+  const setStep = (i, s) => { el.steps.children[i].dataset.state = s; refreshDetail(); };
 
   function stepTime(id) {
     const r = primary(), inp = state.response?.input;
@@ -614,6 +1131,9 @@
     [...el.steps.children].forEach((li) => { li.dataset.state = "waiting"; li.querySelector(".step-time").textContent = ""; });
     el.output.hidden = true;
     lock(false);
+    el.steps.querySelectorAll(".step-button").forEach((b) => { b.disabled = !state.clip; });
+    $("#steps-hint").hidden = !state.clip;
+    if (!state.clip) closeDetail(); else refreshDetail(true);
     const m = model(state.model);
     setStatus(!api.models.length ? "Connecting to the server…" : state.clip ? `Ready to run with the <strong>${lowerFirst(m.name)}</strong>` : "Waiting for a clip");
   }
@@ -653,7 +1173,7 @@
         await scenes[s.id](ms(s.shown), id);
         if (state.responseError) throw state.responseError;
         el.steps.children[i].querySelector(".step-time").textContent = stepTime(s.id);
-        setStep(i, "done");
+        setStep(i, "done");                                 // also refreshes an open step inspector
       }
     } catch (err) {
       if (err.message === "cancelled") return;
@@ -695,7 +1215,13 @@
     $("#group-filter").addEventListener("change", loadResults);
     window.addEventListener("hashchange", showView);
     if (recordMode) document.addEventListener("keydown", (e) => { if ((e.key === "r" || e.key === "R") && !e.ctrlKey && !e.metaKey && !e.altKey) fullReset(); });
-    window.addEventListener("resize", () => { drawFileWave(); if (state.clip) movePlayhead(el.player.currentTime); });
+    window.addEventListener("resize", () => { drawFileWave(); if (state.clip) movePlayhead(el.player.currentTime); refreshDetail(true); });
+    el.steps.addEventListener("click", (e) => {
+      const b = e.target.closest(".step-button");
+      if (b && !b.disabled) (state.detail === b.dataset.step ? closeDetail(true) : openDetail(b.dataset.step));
+    });
+    $("#detail-close").addEventListener("click", () => closeDetail(true));
+    $("#step-detail").addEventListener("keydown", (e) => { if (e.key === "Escape") closeDetail(true); });
     resetRun();
     showView();
     try {

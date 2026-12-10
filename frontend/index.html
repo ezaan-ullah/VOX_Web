@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Vox · M2D Music Dashboard</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27 fill=%27%236E1D1D%27%3E%3Crect x=%273%27 y=%2712%27 width=%273.4%27 height=%278%27 rx=%271.7%27/%3E%3Crect x=%279%27 y=%277%27 width=%273.4%27 height=%2718%27 rx=%271.7%27/%3E%3Crect x=%2715%27 y=%273%27 width=%273.4%27 height=%2726%27 rx=%271.7%27/%3E%3Crect x=%2721%27 y=%279%27 width=%273.4%27 height=%2714%27 rx=%271.7%27/%3E%3Crect x=%2727%27 y=%2713%27 width=%273.4%27 height=%276%27 rx=%271.7%27/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="styles.css?v=4">
+  <link rel="stylesheet" href="styles.css?v=5">
 </head>
 <body>
   <a class="skip-link visually-hidden" href="#content">Skip to the content</a>
@@ -191,6 +191,20 @@
       </div>
 
       <ol class="steps" id="steps"></ol>
+      <p class="steps-hint" id="steps-hint">Click a step to see what it did to your clip.</p>
+
+      <section class="step-detail" id="step-detail" aria-labelledby="detail-title" hidden>
+        <div class="detail-head">
+          <div>
+            <p class="detail-kicker" id="detail-kicker"></p>
+            <h3 class="detail-title" id="detail-title" tabindex="-1"></h3>
+          </div>
+          <button type="button" class="detail-close" id="detail-close" aria-label="Close the step details">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+          </button>
+        </div>
+        <div class="detail-body" id="detail-body"></div>
+      </section>
 
       <div class="output" id="output" hidden>
         <div class="output-main" id="output-main"></div>
@@ -230,7 +244,7 @@
   <div class="visually-hidden" id="announcer" aria-live="polite"></div>
 
   <script src="progress.js?v=4"></script>
-  <script src="dsp.js?v=4"></script>
-  <script src="app.js?v=4"></script>
+  <script src="dsp.js?v=5"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

@@ -43,6 +43,8 @@ def test_predict_upload_returns_real_shape_and_deletes_file(env):
         res = body["results"][0]
         assert res["status"] == "ok" and len(res["top"]) == 5 and len(res["scores"]) == 10
         assert abs(sum(res["scores"]) - 1) < 1e-3
+        stats = res["embedding_stats"]
+        assert set(stats) == {"min", "max", "mean", "std", "norm"} and stats["min"] <= stats["mean"] <= stats["max"]
         assert body["input"]["analyzed_s"] == 6.08 and body["input"]["channels"] == 2
         assert list((tmp / "uploads").glob("*")) == []                       # upload deleted (FR-15)
     with Session() as s:

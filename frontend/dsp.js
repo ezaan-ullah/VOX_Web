@@ -69,11 +69,17 @@ window.DSP = (() => {
     }
   }
 
-  function melBank() {
+  // MELS + 2 edge frequencies of the triangular filters; filter m peaks at edges[m + 1].
+  function melEdges() {
     const hz2mel = (f) => 2595 * Math.log10(1 + f / 700);
     const mel2hz = (m) => 700 * (10 ** (m / 2595) - 1);
     const lo = hz2mel(50), hi = hz2mel(8000);
-    const pts = Array.from({ length: MELS + 2 }, (_, i) => mel2hz(lo + (hi - lo) * i / (MELS + 1)));
+    return Array.from({ length: MELS + 2 }, (_, i) => mel2hz(lo + (hi - lo) * i / (MELS + 1)));
+  }
+  const melCentres = () => melEdges().slice(1, MELS + 1);
+
+  function melBank() {
+    const pts = melEdges();
     const bins = NFFT / 2 + 1;
     return Array.from({ length: MELS }, (_, m) => {
       const row = new Float32Array(bins);
@@ -140,5 +146,5 @@ window.DSP = (() => {
     return c;
   }
 
-  return { SR, MELS, FRAMES, decode, toMono16k, peaks, logMel, melImage, colour };
+  return { SR, HOP, WIN, NFFT, MELS, FRAMES, melCentres, decode, toMono16k, peaks, logMel, melImage, colour };
 })();
