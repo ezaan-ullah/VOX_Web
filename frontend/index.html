@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>M2D Music Dashboard</title>
+  <title>Vox · M2D Music Dashboard</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27 fill=%27%236E1D1D%27%3E%3Crect x=%273%27 y=%2712%27 width=%273.4%27 height=%278%27 rx=%271.7%27/%3E%3Crect x=%279%27 y=%277%27 width=%273.4%27 height=%2718%27 rx=%271.7%27/%3E%3Crect x=%2715%27 y=%273%27 width=%273.4%27 height=%2726%27 rx=%271.7%27/%3E%3Crect x=%2721%27 y=%279%27 width=%273.4%27 height=%2714%27 rx=%271.7%27/%3E%3Crect x=%2727%27 y=%2713%27 width=%273.4%27 height=%276%27 rx=%271.7%27/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="styles.css?v=4">
 </head>
 <body>
   <a class="skip-link visually-hidden" href="#content">Skip to the content</a>
@@ -17,10 +17,11 @@
         <rect x="15" y="3" width="3.4" height="26" rx="1.7"/><rect x="21" y="9" width="3.4" height="14" rx="1.7"/>
         <rect x="27" y="13" width="3.4" height="6" rx="1.7"/>
       </svg>
-      <span class="brand-name">M2D Music Dashboard</span>
+      <span class="brand-name">Vox <span class="brand-sub">M2D Music Dashboard</span></span>
     </div>
     <nav aria-label="Dashboard">
       <ul class="tabs">
+        <li><a href="#overview" data-view="overview">Overview</a></li>
         <li><a href="#results" data-view="results">Results</a></li>
         <li><a href="#demo" data-view="demo">Demo</a></li>
         <li><a href="#about" data-view="about">About</a></li>
@@ -30,13 +31,19 @@
 
   <p class="server-banner" id="server-banner" role="alert" hidden></p>
 
+  <!-- ===================== Overview ===================== -->
+  <section class="view overview-view" id="view-overview" aria-label="Project overview" hidden>
+    <div id="overview-root"></div>
+  </section>
+
   <!-- ===================== Results ===================== -->
   <section class="view results-view" id="view-results" aria-labelledby="results-title" hidden>
     <div class="panel results-panel">
       <div class="results-head">
         <div>
           <h1 class="page-title" id="results-title">Research results</h1>
-          <p class="results-sub">Frozen-feature linear evaluation. Scores in percent: accuracy, or mAP for tagging; mean over probe seeds.</p>
+          <p class="results-sub">Frozen-feature linear evaluation (EVAR protocol). Scores in percent: accuracy, or mAP for tagging; mean over probe seeds with the 95% interval.</p>
+          <p class="results-status"><span class="status-chip s-done">Done</span> Baseline A0 (original M2D/0.7). The further pre-trained arms and the reference models are added as their runs finish.</p>
         </div>
         <label class="filter">Model group
           <select id="group-filter">
@@ -201,7 +208,7 @@
           <h2 class="section-title">Project</h2>
           <p>Vox studies what happens when M2D, a general audio model pre-trained on AudioSet, is further pre-trained on a small, open music collection with one GPU, and how the result compares with music-specific models.</p>
           <h2 class="section-title">Method</h2>
-          <p>M2D is further pre-trained on 10,000 tracks of the Free Music Archive with background noise, a frozen copy of the original model as a teacher, and a pitch (CQT) teacher. Its frozen features are then evaluated with linear probes.</p>
+          <p>M2D is to be further pre-trained on 10,000 tracks of the Free Music Archive with background noise, a frozen copy of the original model as a teacher, and a pitch (CQT) teacher, in five compute-matched arms (A1–A5) plus three data-size runs. Frozen features are evaluated with linear probes. The data and evaluation pipeline are finished; the training runs come next (see the Overview tab).</p>
           <h2 class="section-title">How the demo works</h2>
           <p>Your clip is sent to the server, converted to 16 kHz mono, and its first 6.08 s are turned into a log-mel spectrogram with M2D’s own front-end. The frozen encoder produces a 3,840-value embedding, and a linear probe trained on the task’s dataset turns it into scores. Every number shown comes from the model; nothing is pre-written.</p>
         </div>
@@ -218,9 +225,12 @@
     </div>
   </section>
 
+  <footer class="site-footer">Vox · Final Year Project FYP26-216 · Further pre-training M2D on music</footer>
+
   <div class="visually-hidden" id="announcer" aria-live="polite"></div>
 
-  <script src="dsp.js"></script>
-  <script src="app.js"></script>
+  <script src="progress.js?v=4"></script>
+  <script src="dsp.js?v=4"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>

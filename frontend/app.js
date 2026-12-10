@@ -95,8 +95,11 @@
 
   // ---------- views (Results / Demo / About) ----------
   function showView() {
-    const view = ["results", "demo", "about"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "demo";
-    for (const v of ["results", "demo", "about"]) $(`#view-${v}`).hidden = v !== view;
+    const views = ["overview", "results", "demo", "about"];
+    const view = views.includes(location.hash.slice(1)) ? location.hash.slice(1) : "overview";
+    for (const v of views) $(`#view-${v}`).hidden = v !== view;
+    window.scrollTo({ top: 0 });
+    if (view === "demo") requestAnimationFrame(() => { drawFileWave(); if (state.clip) movePlayhead(el.player.currentTime); });
     document.querySelectorAll(".tabs a").forEach((a) => {
       if (a.dataset.view === view) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
     });
@@ -130,7 +133,7 @@
       const bar = make("div", { className: "bar" });
       bar.style.width = `${(m.music_score / top) * 100}%`;
       track.append(bar);
-      row.append(track, make("span", { className: "bar-value", textContent: m.music_score.toFixed(1) }));
+      row.append(track, make("span", { className: "bar-value", textContent: m.music_score.toFixed(2) }));
       bars.append(row);
     }
 
@@ -148,7 +151,7 @@
       tr.append(make("th", { scope: "row", textContent: m.name }));
       for (const t of data.tasks) {
         const r = m.results[t.code];
-        tr.append(make("td", { textContent: r ? `${r.mean.toFixed(1)}${r.std != null ? ` ± ${r.std.toFixed(1)}` : ""}` : "–" }));
+        tr.append(make("td", { textContent: r ? `${r.mean.toFixed(2)}${r.std != null ? ` ± ${r.std.toFixed(2)}` : r.ci_low != null && r.ci_high != null ? ` ± ${((r.ci_high - r.ci_low) / 2).toFixed(2)}` : ""}` : "–" }));
       }
       body.append(tr);
     }

@@ -75,7 +75,19 @@ python backend\scripts\manage.py set-checkpoint --model further --path m2d_x_mus
 
 Then register its four probes with `--model further`. The **Compare** option shows both models side by side.
 
+## Overview tab
+
+The landing page shows the project's progress (experiments E1–E10, research questions, arms, the A0 reproduction check, next steps and risks). Its content is in `frontend/progress.js`, taken from the progress report of 8 December 2026. Edit that file when the status changes.
+
 ## Results tab
+
+The A0 baseline (EVAR linear probe, from the progress report) is in `data/a0_results.csv`. Load it once on a new database:
+
+```sh
+python backend\scripts\manage.py import-results data\a0_results.csv
+```
+
+Later results are imported the same way:
 
 ```sh
 python backend\scripts\manage.py import-results results.csv
