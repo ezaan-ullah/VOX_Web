@@ -39,7 +39,6 @@ class Task(Base):
     threshold: Mapped[float | None] = mapped_column(Float, nullable=True)
     in_demo: Mapped[bool] = mapped_column(Boolean, default=True)
     in_music_score: Mapped[bool] = mapped_column(Boolean, default=True)
-    top_k: Mapped[int] = mapped_column(Integer, default=5)
     note: Mapped[str] = mapped_column(Text, default="")
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     labels: Mapped[list["Label"]] = relationship(order_by="Label.idx", cascade="all, delete-orphan")
@@ -75,6 +74,26 @@ class EvaluationResult(Base):
     ci_low: Mapped[float | None] = mapped_column(Float, nullable=True)
     ci_high: Mapped[float | None] = mapped_column(Float, nullable=True)
     n_seeds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    imported_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class EvaluationRun(Base):
+    """One probe seed of one model on one task: every metric, sizes and training history (JSON text)."""
+    __tablename__ = "evaluation_run"
+    __table_args__ = (UniqueConstraint("model_id", "task_id", "seed"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    model_id: Mapped[int] = mapped_column(ForeignKey("model.id"))
+    task_id: Mapped[int] = mapped_column(ForeignKey("task.id"))
+    seed: Mapped[int] = mapped_column(Integer)
+    protocol: Mapped[str] = mapped_column(String(32), default="evar")
+    best_epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    epochs_run: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    n_classes: Mapped[int] = mapped_column(Integer)
+    sizes: Mapped[str] = mapped_column(Text)                 # {"train": n, "valid": n, "test": n}
+    test: Mapped[str] = mapped_column(Text)                  # {metric: 0-1}
+    valid: Mapped[str] = mapped_column(Text)
+    history: Mapped[str] = mapped_column(Text)               # [{"epoch", "train_loss", "valid_<metric>"}]
     imported_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 

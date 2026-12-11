@@ -9,13 +9,13 @@
   const EASE_IN_OUT = "cubic-bezier(0.77, 0, 0.175, 1)";
   const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
   const CHECK_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12.5l4 4 8-9"/></svg>';
-  const MAX_BYTES = 10 * 1024 * 1024, WINDOW_SECONDS = 6.08;
+  const MAX_BYTES = 10 * 1024 * 1024, WINDOW_SECONDS = 6.08, MIN_WINDOW = 1;
 
   // How long each step stays on screen (ms, before ?speed=). The times printed beside the steps are measured by the server.
   const STEPS = [
     { id: "check",   name: "Check the file",      shown: 900 },
     { id: "decode",  name: "Decode and resample", shown: 1500 },
-    { id: "window",  name: "Keep first 6.08 s",   shown: 1300 },
+    { id: "window",  name: "Keep 6.08-s window",  shown: 1300 },
     { id: "logmel",  name: "Log-mel spectrogram", shown: 1900 },
     { id: "encoder", name: "Frozen M2D encoder",  shown: 2300 },
     { id: "probe",   name: "Linear probe",        shown: 1300 },
@@ -34,6 +34,8 @@
   // ---------- helpers ----------
   const ms = (x) => x / speed;
   const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+  const fmtClock = (s) => { const c = Math.round(s * 100) / 100; return `${Math.floor(c / 60)}:${(c % 60).toFixed(2).padStart(5, "0")}`; };
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
   const fmtSize = (b) => `${(b / 1048576).toFixed(1)} MB`;
   const fmtMs = (v) => (v == null ? "" : v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
   const pct = (v) => `${Math.round(v * 100)}%`;
@@ -71,16 +73,18 @@
     return { ctx, w, h, dpr };
   }
 
-  function drawWave(canvas, buffer, { channel = -1, seconds = buffer.duration, colourA = "#6E1D1D", colourB = colourA, split = 1, bar = 3, gap = 1 } = {}) {
+  // range: [from, to] as fractions of the drawn span, painted colourA (the rest colourB); split = [0, split].
+  function drawWave(canvas, buffer, { channel = -1, seconds = buffer.duration, offset = 0, keep = seconds, colourA = "#6E1D1D", colourB = colourA, split = 1, range = [0, split], bar = 3, gap = 1 } = {}) {
     const { ctx, w, h, dpr } = fitCanvas(canvas);
     const step = (bar + gap) * dpr, cols = Math.floor(w / step);
-    const pk = DSP.peaks(buffer, cols, channel, seconds);
+    const pk = DSP.peaks(buffer, cols, channel, seconds, offset, keep);
     let max = 0.001;
     for (let i = 0; i < pk.length; i++) max = Math.max(max, Math.abs(pk[i]));
     for (let i = 0; i < cols; i++) {
       const lo = pk[2 * i] / max, hi = pk[2 * i + 1] / max;
       const top = h / 2 - Math.max(hi, 0.02) * (h / 2 - 2), bottom = h / 2 - Math.min(lo, -0.02) * (h / 2 - 2);
-      ctx.fillStyle = i / cols < split ? colourA : colourB;
+      const f = (i + 0.5) / cols;
+      ctx.fillStyle = f >= range[0] && f < range[1] ? colourA : colourB;
       ctx.beginPath();
       ctx.roundRect(i * step, top, bar * dpr, bottom - top, (bar * dpr) / 2);
       ctx.fill();
@@ -117,6 +121,7 @@
       return;
     }
     const has = data.models.length > 0;
+    state.results = data;
     $("#results-empty").textContent = "No results have been imported yet. They appear here once the evaluation runs are imported with the developer script.";
     $("#results-empty").hidden = has; $("#results-body").hidden = !has;
     if (!has) return;
@@ -151,13 +156,338 @@
       tr.append(make("th", { scope: "row", textContent: m.name }));
       for (const t of data.tasks) {
         const r = m.results[t.code];
-        tr.append(make("td", { textContent: r ? `${r.mean.toFixed(2)}${r.std != null ? ` ± ${r.std.toFixed(2)}` : r.ci_low != null && r.ci_high != null ? ` ± ${((r.ci_high - r.ci_low) / 2).toFixed(2)}` : ""}` : "–" }));
+        const text = r ? `${r.mean.toFixed(2)}${r.ci_low != null && r.ci_high != null ? ` ± ${((r.ci_high - r.ci_low) / 2).toFixed(2)}` : r.std != null ? ` ± ${r.std.toFixed(2)} (sd)` : ""}` : "–";
+        const td = make("td");
+        if (r && m.detailed?.includes(t.code)) {
+          const b = make("button", { type: "button", className: "cell-link", textContent: text, title: "Show the detailed results" });
+          b.setAttribute("aria-label", `${text}: show detailed results for ${m.name} on ${t.name}`);
+          b.addEventListener("click", () => openDetails(m.code, t.code, true));
+          td.append(b);
+        } else td.textContent = text;
+        tr.append(td);
       }
       body.append(tr);
     }
     const sep = data.tasks.filter((t) => !t.in_music_score).map((t) => `${t.name}: ${t.note}`);
     $("#results-notes").textContent = sep.join(" ");
+    renderDetailsControls(data);
   }
+
+  // ---------- Results tab: detailed results ----------
+  // One model and task at a time: headline, dataset facts, every metric, the spread of the probe
+  // seeds, their training curves and a per-seed table. Hovering a seed anywhere highlights it everywhere.
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const svgEl = (tag, attrs = {}) => {
+    const n = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    return n;
+  };
+  const f2 = (v) => (v == null ? "–" : v.toFixed(2));
+  const pm = (s) => (s ? `${f2(s.mean)}${s.std != null ? ` ± ${f2(s.std)}` : ""}` : "–");
+  const ci = (s) => (s && s.ci_low != null ? `${f2(s.ci_low)}–${f2(s.ci_high)}` : "–");
+  const rd = { model: null, task: null, data: null, cache: new Map(), seed: null };
+
+  function niceTicks(lo, hi, count = 5) {
+    const raw = (hi - lo) / count, mag = 10 ** Math.floor(Math.log10(raw));
+    const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw) || raw;
+    const out = [];
+    for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(6));
+    return { ticks: out, step };
+  }
+  const tickText = (v, step) => v.toFixed(step < 0.1 ? 2 : step < 1 ? 1 : 0);
+
+  function renderDetailsControls(data) {
+    const sec = $("#details");
+    const models = data.models.filter((m) => m.detailed?.length);
+    sec.hidden = !models.length;
+    if (!models.length) return;
+    if (!models.some((m) => m.code === rd.model)) rd.model = models[0].code;
+    const model = models.find((m) => m.code === rd.model);
+    const tasks = data.tasks.filter((t) => model.detailed.includes(t.code));
+    if (!tasks.some((t) => t.code === rd.task)) rd.task = tasks[0].code;
+
+    const sel = $("#details-model");
+    sel.innerHTML = "";
+    for (const m of models) sel.append(make("option", { value: m.code, textContent: m.name, selected: m.code === rd.model }));
+    $("#details-model-wrap").hidden = models.length < 2;
+
+    const seg = $("#details-tasks");
+    seg.innerHTML = "";
+    for (const t of tasks) {
+      const b = make("button", { type: "button", className: "seg-button" });
+      b.append(make("span", { textContent: t.name }), make("span", { className: "seg-sub", textContent: t.dataset }));
+      b.setAttribute("aria-pressed", String(t.code === rd.task));
+      b.addEventListener("click", () => openDetails(rd.model, t.code));
+      seg.append(b);
+    }
+    loadDetails();
+  }
+
+  function openDetails(model, task, scroll = false) {
+    rd.model = model; rd.task = task;
+    if (state.results) renderDetailsControls(state.results);
+    if (scroll) $("#details").scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
+  }
+
+  async function loadDetails() {
+    const key = `${rd.model}/${rd.task}`, body = $("#details-body");
+    let d = rd.cache.get(key);
+    if (!d) {
+      body.classList.add("is-loading");                   // keep the previous render, dimmed, while fetching
+      try {
+        d = await getJSON(`/api/results/${encodeURIComponent(rd.model)}/${encodeURIComponent(rd.task)}`);
+        rd.cache.set(key, d);
+      } catch {
+        body.classList.remove("is-loading");
+        body.replaceChildren(make("p", { className: "empty-state", textContent: "The detailed results could not be loaded from the server." }));
+        return;
+      }
+      if (key !== `${rd.model}/${rd.task}`) return;   // a newer choice was made meanwhile
+    }
+    body.classList.remove("is-loading");
+    rd.data = d; rd.seed = null;
+    renderDetails();
+  }
+
+  function setSeed(seed) {
+    rd.seed = seed;
+    const body = $("#details-body");
+    body.classList.toggle("has-seed", seed != null);
+    body.querySelectorAll("[data-seed]").forEach((n) => n.classList.toggle("is-seed", seed != null && +n.dataset.seed === seed));
+    body.querySelectorAll(".curve-line").forEach((n) => { if (+n.dataset.seed === seed) n.parentNode.append(n); });  // draw on top
+  }
+
+  function renderDetails() {
+    const d = rd.data, body = $("#details-body"), primary = d.metrics[0];
+    body.replaceChildren();
+    const sm = d.summary || primary.test;
+
+    const head = make("div", { className: "details-head" });
+    head.append(make("p", { className: "details-kicker", textContent: `${d.task.name} · ${d.task.dataset} (${d.task.size}) · ${d.model.name}` }));
+    const hero = make("p", { className: "details-hero" });
+    hero.append(make("strong", { textContent: `${f2(sm.mean)}%` }),
+      make("span", { textContent: ` ${primary.label}${sm.std != null ? `, ± ${f2(sm.std)} across seeds` : ""}` }));
+    head.append(hero, make("p", { className: "details-sub",
+      textContent: `Mean of ${d.runs.length} probe seed${d.runs.length > 1 ? "s" : ""} on the test split${sm.ci_low != null ? `, 95% interval ${ci(sm)}` : ""}.` }));
+    if (!d.task.in_music_score && d.task.note) head.append(make("p", { className: "details-note", textContent: d.task.note }));
+    body.append(head);
+
+    const grid = make("div", { className: "details-grid" });
+    const charts = make("div", { className: "details-charts" });
+    const side = make("div", { className: "details-side" });
+
+    // spread of the seeds
+    const spread = make("figure", { className: "chart-card" });
+    spread.append(make("figcaption", { className: "chart-title", textContent: `Test ${primary.label.toLowerCase()} of each seed` }));
+    const spreadPlot = make("div", { className: "chart-plot" });
+    spread.append(spreadPlot, make("p", { className: "chart-key", innerHTML: '<span class="key-dot"></span> one seed <span class="key-line"></span> mean <span class="key-band"></span> 95% interval' }));
+    // training curves
+    const curves = make("figure", { className: "chart-card" });
+    curves.append(make("figcaption", { className: "chart-title", textContent: `${d.curves.metric_label} during probe training` }));
+    const curvePlot = make("div", { className: "chart-plot" });
+    const chips = make("div", { className: "seed-chips", role: "group" });
+    chips.setAttribute("aria-label", "Highlight a seed");
+    for (const c of d.curves.seeds) {
+      const b = make("button", { type: "button", className: "seed-chip", textContent: `Seed ${c.seed}` });
+      b.dataset.seed = c.seed;
+      b.addEventListener("pointerenter", () => setSeed(c.seed));
+      b.addEventListener("focus", () => setSeed(c.seed));
+      b.addEventListener("pointerleave", () => setSeed(null));
+      b.addEventListener("blur", () => setSeed(null));
+      chips.append(b);
+    }
+    curves.append(curvePlot, make("p", { className: "chart-key", innerHTML: '<span class="key-dot"></span> best epoch (the probe kept from each run)' }), chips);
+    charts.append(spread, curves);
+
+    // dataset facts
+    const f = d.facts, seeds = d.runs.map((r) => r.seed);
+    const factsBox = make("div", { className: "details-card" });
+    factsBox.append(make("h3", { className: "card-title", textContent: "Dataset and protocol" }));
+    const dl = make("dl", { className: "details-facts" });
+    for (const [k, v] of [
+      ["Classes", `${num(f.classes)}${d.task.metric === "mAP" ? " tags (multi-label)" : ""}`],
+      ["Training set", num(f.train)], ["Validation set", num(f.valid)], ["Test set", num(f.test)],
+      ["Protocol", `${f.protocol === "evar" ? "EVAR" : f.protocol} linear probe, frozen encoder`],
+      ["Seeds", seeds.length > 1 ? `${seeds[0]}–${seeds[seeds.length - 1]} (${seeds.length})` : String(seeds[0])],
+    ]) dl.append(make("dt", { textContent: k }), make("dd", { textContent: v }));
+    factsBox.append(dl);
+
+    // all metrics
+    const metricsBox = make("div", { className: "details-card" });
+    metricsBox.append(make("h3", { className: "card-title", textContent: "All metrics (%)" }));
+    const mt = make("table", { className: "details-table" });
+    mt.innerHTML = '<thead><tr><th scope="col">Metric</th><th scope="col">Test</th><th scope="col">95% CI</th><th scope="col">Validation</th></tr></thead><tbody></tbody>';
+    for (const m of d.metrics) {
+      const tr = make("tr", { className: m.primary ? "is-primary" : "" });
+      const th = make("th", { scope: "row", textContent: m.label });
+      if (m.primary) th.append(make("span", { className: "primary-tag", textContent: "reported" }));
+      tr.append(th, make("td", { textContent: pm(m.test) }), make("td", { textContent: ci(m.test) }), make("td", { textContent: pm(m.valid) }));
+      mt.tBodies[0].append(tr);
+    }
+    metricsBox.append(mt, make("p", { className: "card-note", textContent: "Mean ± standard deviation across seeds." }));
+    side.append(factsBox, metricsBox);
+    grid.append(charts, side);
+    body.append(grid);
+
+    // per-seed table
+    const runsBox = make("div", { className: "details-card details-runs" });
+    runsBox.append(make("h3", { className: "card-title", textContent: "Each seed (%)" }));
+    const wrap = make("div", { className: "table-wrap" });
+    const rt = make("table", { className: "details-table seed-table" });
+    const hr = make("tr");
+    hr.append(make("th", { scope: "col", textContent: "Seed" }));
+    for (const m of d.metrics) hr.append(make("th", { scope: "col", textContent: m.label }));
+    hr.append(make("th", { scope: "col", textContent: "Best epoch" }), make("th", { scope: "col", textContent: "Training time" }));
+    const thead = make("thead"); thead.append(hr);
+    const tb = make("tbody");
+    const pv = d.runs.map((r) => r.test[primary.key]);
+    const hi = Math.max(...pv), lo = Math.min(...pv);
+    for (const r of d.runs) {
+      const tr = make("tr");
+      tr.dataset.seed = r.seed;
+      const th = make("th", { scope: "row", textContent: String(r.seed) });
+      const v = r.test[primary.key];
+      if (d.runs.length > 1 && v === hi) th.append(make("span", { className: "seed-tag", textContent: "highest" }));
+      else if (d.runs.length > 1 && v === lo) th.append(make("span", { className: "seed-tag", textContent: "lowest" }));
+      tr.append(th);
+      for (const m of d.metrics) tr.append(make("td", { textContent: f2(r.test[m.key]), className: m.primary ? "is-primary" : "" }));
+      tr.append(make("td", { textContent: r.best_epoch != null ? `${r.best_epoch}${r.epochs_run ? ` of ${r.epochs_run}` : ""}` : "–" }),
+                make("td", { textContent: r.seconds != null ? `${r.seconds.toFixed(1)} s` : "–" }));
+      tr.addEventListener("pointerenter", () => setSeed(r.seed));
+      tr.addEventListener("pointerleave", () => setSeed(null));
+      tb.append(tr);
+    }
+    rt.append(thead, tb);
+    wrap.append(rt);
+    runsBox.append(wrap, make("p", { className: "card-note", textContent: "Test split. Best epoch is the epoch with the highest validation score; training stops early when it no longer improves." }));
+    body.append(runsBox);
+
+    const draw = () => { drawSpread(spreadPlot, d, primary); drawCurves(curvePlot, d); setSeed(rd.seed); };
+    draw();
+    rd.redraw = draw;
+  }
+
+  // Dot strip: one dot per seed on the reported metric's axis, mean line and 95% band.
+  function drawSpread(host, d, primary) {
+    const W = Math.max(280, host.clientWidth), H = 116, pad = { l: 14, r: 14, t: 26, b: 34 };
+    const vals = d.runs.map((r) => r.test[primary.key]), sm = primary.test;
+    let lo = Math.min(...vals, sm.ci_low ?? Infinity), hi = Math.max(...vals, sm.ci_high ?? -Infinity);
+    const span = Math.max(hi - lo, 0.2);
+    lo -= span * 0.15; hi += span * 0.15;
+    const { ticks, step } = niceTicks(lo, hi, W < 420 ? 4 : 6);
+    const x = (v) => pad.l + ((v - lo) / (hi - lo)) * (W - pad.l - pad.r), base = H - pad.b;
+    const svg = svgEl("svg", { width: W, height: H, class: "chart-svg", role: "img",
+      "aria-label": `Test ${primary.label} for ${vals.length} seeds, from ${f2(Math.min(...vals))} to ${f2(Math.max(...vals))}%, mean ${f2(sm.mean)}%. Values are in the table below.` });
+    for (const t of ticks) {
+      svg.append(svgEl("line", { x1: x(t), x2: x(t), y1: pad.t - 10, y2: base, class: "grid" }));
+      const tx = svgEl("text", { x: x(t), y: H - 12, class: "tick", "text-anchor": "middle" });
+      tx.textContent = tickText(t, step);
+      svg.append(tx);
+    }
+    svg.append(svgEl("line", { x1: pad.l, x2: W - pad.r, y1: base, y2: base, class: "axis" }));
+    if (sm.ci_low != null) svg.append(svgEl("rect", { x: x(sm.ci_low), y: pad.t - 10, width: Math.max(1, x(sm.ci_high) - x(sm.ci_low)), height: base - pad.t + 10, class: "ci-band" }));
+    svg.append(svgEl("line", { x1: x(sm.mean), x2: x(sm.mean), y1: pad.t - 14, y2: base, class: "mean-line" }));
+    const ml = svgEl("text", { x: x(sm.mean), y: pad.t - 17, class: "chart-label", "text-anchor": x(sm.mean) > W - 70 ? "end" : x(sm.mean) < 70 ? "start" : "middle" });
+    ml.textContent = `mean ${f2(sm.mean)}`;
+    svg.append(ml);
+    // dodge dots that would overlap (identical or very close values) into a second row
+    const placed = [];
+    const tip = make("div", { className: "chart-tip", hidden: true });
+    d.runs.forEach((r) => {
+      const cx = x(r.test[primary.key]);
+      let row = 0;
+      while (placed.some((p) => p.row === row && Math.abs(p.cx - cx) < 12)) row++;
+      placed.push({ cx, row });
+      const cy = base - 22 - row * 14;
+      const g = svgEl("g", { class: "seed-dot", tabindex: 0, role: "img", "aria-label": `Seed ${r.seed}: ${f2(r.test[primary.key])}%` });
+      g.dataset.seed = r.seed;
+      g.append(svgEl("circle", { cx, cy, r: 12, class: "hit" }), svgEl("circle", { cx, cy, r: 5, class: "dot" }));
+      const show = () => {
+        setSeed(r.seed);
+        tip.textContent = `Seed ${r.seed} · ${f2(r.test[primary.key])}%`;
+        tip.hidden = false;
+        tip.style.left = `${clamp(cx, 50, W - 50)}px`; tip.style.top = `${cy - 14}px`;
+      };
+      const hide = () => { setSeed(null); tip.hidden = true; };
+      g.addEventListener("pointerenter", show); g.addEventListener("focus", show);
+      g.addEventListener("pointerleave", hide); g.addEventListener("blur", hide);
+      svg.append(g);
+    });
+    host.replaceChildren(svg, tip);
+  }
+
+  // Validation score per epoch, one line per seed, dot at each seed's best epoch; crosshair readout.
+  function drawCurves(host, d) {
+    const seeds = d.curves.seeds.filter((s) => s.points.length);
+    const W = Math.max(280, host.clientWidth), H = 230, pad = { l: 40, r: 14, t: 12, b: 34 };
+    if (!seeds.length) { host.replaceChildren(make("p", { className: "card-note", textContent: "No training history was saved for this task." })); return; }
+    const all = seeds.flatMap((s) => s.points);
+    const maxE = Math.max(...all.map((p) => p[0]));
+    const ys = all.map((p) => p[1]);
+    const yr = niceTicks(Math.min(...ys), Math.max(...ys), 4);
+    const y0 = Math.floor(Math.min(...ys) / yr.step) * yr.step, y1 = Math.ceil(Math.max(...ys) / yr.step) * yr.step;
+    const x = (e) => pad.l + ((e - 1) / Math.max(1, maxE - 1)) * (W - pad.l - pad.r);
+    const y = (v) => H - pad.b - ((v - y0) / (y1 - y0 || 1)) * (H - pad.t - pad.b);
+    const svg = svgEl("svg", { width: W, height: H, class: "chart-svg", role: "img",
+      "aria-label": `${d.curves.metric_label} against epoch for ${seeds.length} seeds, up to ${maxE} epochs. Best epochs and scores are in the table below.` });
+    for (const t of niceTicks(y0, y1, 4).ticks) {
+      svg.append(svgEl("line", { x1: pad.l, x2: W - pad.r, y1: y(t), y2: y(t), class: "grid" }));
+      const tx = svgEl("text", { x: pad.l - 8, y: y(t) + 4, class: "tick", "text-anchor": "end" });
+      tx.textContent = tickText(t, yr.step);
+      svg.append(tx);
+    }
+    const xt = niceTicks(1, maxE, W < 420 ? 4 : 6);
+    for (const t of [1, ...xt.ticks.filter((t) => t > 1)]) {
+      const tx = svgEl("text", { x: x(t), y: H - 14, class: "tick", "text-anchor": "middle" });
+      tx.textContent = String(Math.round(t));
+      svg.append(tx);
+    }
+    svg.append(svgEl("line", { x1: pad.l, x2: W - pad.r, y1: H - pad.b, y2: H - pad.b, class: "axis" }));
+    const xl = svgEl("text", { x: W - pad.r, y: H - 1, class: "tick", "text-anchor": "end" });
+    xl.textContent = "epoch";
+    svg.append(xl);
+    const lines = svgEl("g"), marks = svgEl("g");
+    for (const s of seeds) {
+      const dpath = s.points.map((p, i) => `${i ? "L" : "M"}${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join("");
+      const path = svgEl("path", { d: dpath, class: "curve-line" });
+      path.dataset.seed = s.seed;
+      lines.append(path);
+      const best = s.points.find((p) => p[0] === s.best_epoch);
+      if (best) {
+        const c = svgEl("circle", { cx: x(best[0]), cy: y(best[1]), r: 4.5, class: "best-dot" });
+        c.dataset.seed = s.seed;
+        marks.append(c);
+      }
+    }
+    const cross = svgEl("line", { y1: pad.t, y2: H - pad.b, class: "crosshair", visibility: "hidden" });
+    svg.append(lines, cross, marks);
+    const hit = svgEl("rect", { x: pad.l, y: pad.t, width: W - pad.l - pad.r, height: H - pad.t - pad.b, class: "hit-area" });
+    svg.append(hit);
+    const tip = make("div", { className: "chart-tip", hidden: true });
+    hit.addEventListener("pointermove", (e) => {
+      const rect = svg.getBoundingClientRect(), px = e.clientX - rect.left, py = e.clientY - rect.top;
+      const epoch = clamp(Math.round(1 + ((px - pad.l) / (W - pad.l - pad.r)) * (maxE - 1)), 1, maxE);
+      let best = null;
+      for (const s of seeds) {
+        const p = s.points.find((q) => q[0] === epoch) || s.points[s.points.length - 1];
+        const dist = Math.abs(y(p[1]) - py) + (p[0] === epoch ? 0 : 1e6);    // seeds that stopped earlier lose
+        if (!best || dist < best.dist) best = { s, p, dist };
+      }
+      setSeed(best.s.seed);
+      cross.setAttribute("x1", x(epoch)); cross.setAttribute("x2", x(epoch)); cross.setAttribute("visibility", "visible");
+      tip.textContent = `Seed ${best.s.seed} · epoch ${best.p[0]} · ${best.p[1].toFixed(1)}%${best.p[0] === best.s.best_epoch ? " (best)" : ""}`;
+      tip.hidden = false;
+      tip.style.left = `${clamp(x(best.p[0]), 90, W - 90)}px`; tip.style.top = `${y(best.p[1]) - 14}px`;
+    });
+    hit.addEventListener("pointerleave", () => { setSeed(null); cross.setAttribute("visibility", "hidden"); tip.hidden = true; });
+    host.replaceChildren(svg, tip);
+  }
+
+  let detailsResize = 0;
+  new ResizeObserver(() => {
+    cancelAnimationFrame(detailsResize);
+    detailsResize = requestAnimationFrame(() => { if (rd.data && !$("#details").hidden && rd.redraw) rd.redraw(); });
+  }).observe($("#details-body"));
 
   // ---------- choices ----------
   function buildChoices() {
@@ -266,7 +596,7 @@
       head = Array.from(view.slice(0, 12));                      // copied now: decoding detaches the buffer
       if (format.kind === "MP3" && format.offset != null) frame = { offset: format.offset, bytes: Array.from(view.slice(format.offset, format.offset + 4)) };
       buffer = await DSP.decode(bytes);
-      mono = await DSP.toMono16k(buffer, WINDOW_SECONDS);
+      mono = await DSP.toMono16k(buffer, WINDOW_SECONDS, 0, Math.min(WINDOW_SECONDS, buffer.duration));
       mel = DSP.logMel(mono);
     } catch {
       return showError("The file could not be read.");
@@ -277,9 +607,10 @@
       channels: format.channels || buffer.numberOfChannels, rate: format.rate || buffer.sampleRate,
       mel, melImage: DSP.melImage(mel), url: URL.createObjectURL(file),
       mono, head, frame, fileExt: ext, cache: {},
+      sel: { start: 0, length: Math.min(WINDOW_SECONDS, buffer.duration) },   // default: the first 6.08 s
     };
+    selToken++; clearTimeout(selTimer); selTimer = 0;
     showFileCard();
-    if (buffer.duration > WINDOW_SECONDS) el.note.textContent = "Only the first 6 s will be analyzed.";
     resetRun();
   }
 
@@ -298,12 +629,123 @@
     el.seek.value = 0;
     el.play.dataset.playing = "false";
     el.play.setAttribute("aria-label", "Play");
+    syncSelectionUI();
     requestAnimationFrame(() => { drawFileWave(); movePlayhead(0); });
   }
 
   function drawFileWave() {
-    if (!state.clip) return;
-    drawWave(el.wave, state.clip.buffer, { colourA: "#6E1D1D", colourB: "#CDBFBA", split: WINDOW_SECONDS / state.clip.duration });
+    const c = state.clip;
+    if (!c) return;
+    drawWave(el.wave, c.buffer, { colourA: "#6E1D1D", colourB: "#CDBFBA", range: [c.sel.start / c.duration, selEnd() / c.duration] });
+    $("#sel-box").classList.toggle("is-narrow", (c.sel.length / c.duration) * el.wave.clientWidth < 34);
+  }
+
+  // ---------- analysed window: which part of the clip the model gets ----------
+  const selEnd = () => state.clip.sel.start + state.clip.sel.length;
+  const maxWindow = () => Math.min(WINDOW_SECONDS, state.clip.duration);
+  const listenMode = () => el.form.querySelector('input[name="listen"]:checked')?.value || "all";
+  let selTimer = 0, selToken = 0;
+
+  // Moves/resizes the window (clamped to the clip, 1–6.08 s). The browser's own spectrogram follows after a
+  // short pause; a result already on screen is cleared, because it belongs to the old window.
+  function setSelection(start, length) {
+    const c = state.clip;
+    if (!c || state.running) return;
+    const maxL = maxWindow();
+    length = clamp(length, Math.min(MIN_WINDOW, maxL), maxL);
+    start = clamp(start, 0, Math.max(0, c.duration - length));
+    if (Math.abs(start - c.sel.start) < 1e-4 && Math.abs(length - c.sel.length) < 1e-4) return;
+    c.sel = { start, length };
+    syncSelectionUI();
+    drawFileWave();
+    keepPlaybackInside();
+    if (state.response || !el.output.hidden) resetRun();
+    clearTimeout(selTimer);
+    selTimer = setTimeout(recomputeSelection, 120);
+  }
+
+  async function recomputeSelection() {
+    clearTimeout(selTimer); selTimer = 0;
+    const c = state.clip, token = ++selToken;
+    if (!c) return;
+    const { start, length } = c.sel;
+    const mono = await DSP.toMono16k(c.buffer, WINDOW_SECONDS, start, length);
+    if (token !== selToken || c !== state.clip) return;
+    const mel = DSP.logMel(mono);
+    Object.assign(c, { mono, mel, melImage: DSP.melImage(mel), cache: {} });
+    refreshDetail(true);
+  }
+
+  // Run with what is on screen: finish a pending spectrogram update first.
+  const flushSelection = () => (selTimer ? recomputeSelection() : Promise.resolve());
+
+  function syncSelectionUI() {
+    const c = state.clip;
+    if (!c) return;
+    const { start, length } = c.sel, box = $("#sel-box"), maxL = maxWindow(), pad = WINDOW_SECONDS - length;
+    box.style.left = `${(start / c.duration) * 100}%`;
+    box.style.width = `${(length / c.duration) * 100}%`;
+    box.setAttribute("aria-valuemax", Math.max(0, c.duration - length).toFixed(2));
+    box.setAttribute("aria-valuenow", start.toFixed(2));
+    box.setAttribute("aria-valuetext", `Starts at ${fmtClock(start)}, ${length.toFixed(2)} s long`);
+    $("#sel-readout").textContent = `Analysing ${fmtClock(start)} – ${fmtClock(start + length)}` +
+      (pad > 0.005 ? ` (${length.toFixed(2)} s, padded with ${pad.toFixed(2)} s of silence)` : ` (${length.toFixed(2)} s)`);
+    const slider = $("#sel-length");
+    slider.min = Math.min(MIN_WINDOW, maxL).toFixed(2);
+    slider.max = maxL.toFixed(2);
+    slider.value = length.toFixed(2);
+    $("#sel-length-value").textContent = `${length.toFixed(2)} s`;
+    const reset = $("#sel-reset");
+    reset.textContent = c.duration > WINDOW_SECONDS ? "Reset to the first 6.08 s" : "Reset to the whole clip";
+    reset.hidden = start < 1e-4 && Math.abs(length - maxL) < 1e-4;
+  }
+
+  // In "Selection" mode playback stays inside the window.
+  function keepPlaybackInside() {
+    const c = state.clip;
+    if (!c || listenMode() !== "selection") return;
+    const t = el.player.currentTime;
+    if (t < c.sel.start || t >= selEnd() - 0.02) { el.player.currentTime = c.sel.start; movePlayhead(c.sel.start); }
+  }
+
+  function bindSelection() {
+    const box = $("#sel-box");
+    let drag = null;
+    box.addEventListener("pointerdown", (e) => {
+      const c = state.clip;
+      if (!c || state.running || e.button > 0) return;
+      e.preventDefault(); e.stopPropagation();
+      drag = { edge: e.target.dataset.edge || null, x0: e.clientX, start: c.sel.start, length: c.sel.length, perPx: c.duration / el.wave.clientWidth };
+      box.setPointerCapture(e.pointerId);
+      box.classList.add("is-dragging");
+      box.focus({ preventScroll: true });
+    });
+    box.addEventListener("pointermove", (e) => {
+      if (!drag || !state.clip) return;
+      const dt = (e.clientX - drag.x0) * drag.perPx, c = state.clip, end = drag.start + drag.length;
+      if (!drag.edge) setSelection(drag.start + dt, drag.length);
+      else if (drag.edge === "end") setSelection(drag.start, Math.min(drag.length + dt, c.duration - drag.start));
+      else {
+        const s0 = clamp(drag.start + dt, Math.max(0, end - maxWindow()), end - Math.min(MIN_WINDOW, maxWindow()));
+        setSelection(s0, end - s0);
+      }
+    });
+    const stop = () => { drag = null; box.classList.remove("is-dragging"); };
+    box.addEventListener("pointerup", stop);
+    box.addEventListener("pointercancel", stop);
+    box.addEventListener("keydown", (e) => {
+      const c = state.clip;
+      if (!c || state.running) return;
+      const step = e.shiftKey ? 1 : 0.1;
+      const to = { ArrowLeft: c.sel.start - step, ArrowDown: c.sel.start - step, ArrowRight: c.sel.start + step, ArrowUp: c.sel.start + step,
+                   PageDown: c.sel.start - 5, PageUp: c.sel.start + 5, Home: 0, End: c.duration }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      setSelection(to, c.sel.length);
+    });
+    $("#sel-length").addEventListener("input", (e) => { if (state.clip) setSelection(state.clip.sel.start, Number(e.target.value)); });
+    $("#sel-reset").addEventListener("click", () => { if (state.clip) setSelection(0, maxWindow()); });
+    el.form.querySelectorAll('input[name="listen"]').forEach((r) => r.addEventListener("change", keepPlaybackInside));
   }
 
   function movePlayhead(t) {
@@ -317,14 +759,28 @@
 
   function bindPlayer() {
     let raf = 0;
-    const tick = () => { movePlayhead(el.player.currentTime); raf = requestAnimationFrame(tick); };
-    el.play.addEventListener("click", () => (el.player.paused ? el.player.play() : el.player.pause()));
+    const tick = () => {
+      const c = state.clip;
+      if (c && listenMode() === "selection" && el.player.currentTime >= selEnd() - 0.01) {
+        el.player.pause();
+        el.player.currentTime = c.sel.start;
+        movePlayhead(c.sel.start);
+        return;
+      }
+      movePlayhead(el.player.currentTime);
+      raf = requestAnimationFrame(tick);
+    };
+    el.play.addEventListener("click", () => {
+      if (!el.player.paused) return el.player.pause();
+      keepPlaybackInside();
+      el.player.play();
+    });
     el.player.addEventListener("play", () => { el.play.dataset.playing = "true"; el.play.setAttribute("aria-label", "Pause"); raf = requestAnimationFrame(tick); });
     el.player.addEventListener("pause", () => {
       el.play.dataset.playing = "false"; el.play.setAttribute("aria-label", "Play"); cancelAnimationFrame(raf);
       movePlayhead(el.player.currentTime);
     });
-    el.player.addEventListener("ended", () => movePlayhead(0));
+    el.player.addEventListener("ended", () => movePlayhead(listenMode() === "selection" && state.clip ? state.clip.sel.start : 0));
     el.seek.addEventListener("input", () => {
       if (!state.clip) return;
       el.player.currentTime = (el.seek.value / 1000) * state.clip.duration;
@@ -383,17 +839,18 @@
     },
 
     async window(dur, id) {
-      const c = state.clip, frac = Math.min(1, WINDOW_SECONDS / c.duration);
+      const c = state.clip, { start, length } = c.sel, a = start / c.duration, b = Math.min(1, (start + length) / c.duration);
       const full = $("#window-full"), detail = $("#window-detail"), box = $("#window-box");
-      for (const n of [full, detail, box]) n.getAnimations().forEach((a) => a.cancel());
-      $("#window-caption").textContent = c.duration > WINDOW_SECONDS
-        ? `Keeps the first 6.08 s of ${fmtTime(c.duration)}`
-        : `Pads the ${c.duration.toFixed(1)}-s clip to one 6.08-s window`;
+      for (const n of [full, detail, box]) n.getAnimations().forEach((x) => x.cancel());
+      const span = `${fmtClock(start)} – ${fmtClock(start + length)}`;
+      $("#window-caption").textContent = length < WINDOW_SECONDS - 0.005
+        ? `Pads the ${length.toFixed(2)}-s window (${span}) to 6.08 s`
+        : start < 1e-4 ? `Keeps the first 6.08 s of ${fmtTime(c.duration)}` : `Keeps ${span} of ${fmtTime(c.duration)}`;
       el.stage.dataset.scene = "window";
-      drawWave(full, c.buffer, { colourA: "#6E1D1D", colourB: "#CDBFBA", split: frac, bar: 2, gap: 1 });
-      drawWave(detail, c.buffer, { seconds: Math.min(c.duration, WINDOW_SECONDS), colourA: "#6E1D1D", bar: 3, gap: 1 });
-      const narrow = `inset(0 ${(1 - frac) * 100}% 0 0 round 6px)`;
-      animate(box, [{ clipPath: "inset(0 100% 0 0 round 6px)" }, { clipPath: narrow }], { duration: ms(380), delay: ms(250), easing: EASE_OUT });
+      drawWave(full, c.buffer, { colourA: "#6E1D1D", colourB: "#CDBFBA", range: [a, b], bar: 2, gap: 1 });
+      drawWave(detail, c.buffer, { seconds: WINDOW_SECONDS, offset: start, keep: length, colourA: "#6E1D1D", bar: 3, gap: 1 });
+      const narrow = `inset(0 ${(1 - b) * 100}% 0 ${a * 100}% round 6px)`;
+      animate(box, [{ clipPath: `inset(0 ${(1 - a) * 100}% 0 ${a * 100}% round 6px)` }, { clipPath: narrow }], { duration: ms(380), delay: ms(250), easing: EASE_OUT });
       const t1 = ms(900), grow = ms(760);
       animate(box, [{ clipPath: narrow, opacity: 1 }, { clipPath: "inset(0 0 0 0 round 6px)", opacity: 1 }, { clipPath: "inset(0 0 0 0 round 6px)", opacity: 0 }],
               { duration: grow * 1.35, delay: t1, easing: EASE_IN_OUT, composite: "replace" });
@@ -521,6 +978,60 @@
   const predicted = (r, t) => (r.status !== "ok" ? [] : t.multi_label ? r.above_threshold : [r.top[0].label]);
   const pitchCells = (label) => (/^\d+$/.test(label) ? [noteName(+label), `MIDI ${label}`, `${midiHz(+label).toFixed(1)} Hz`] : [label]);
 
+  const withThreshold = (row, thr) => {
+    const line = make("div", { className: "threshold" });
+    line.style.left = `${thr * 100}%`;
+    row.querySelector(".bar-track").append(line);
+    return row;
+  };
+  const noun = (t, n) => (t.multi_label ? (n === 1 ? "tag" : "tags") : n === 1 ? "class" : "classes");
+
+  // Every score of one model, ranked, with a search box. Rows are built once and filtered by hiding.
+  let searchId = 0;
+  function scoreSearch(r, t) {
+    const n = r.scores.length, id = `score-search-${++searchId}`;
+    const details = make("details", { className: "score-search" });
+    details.append(make("summary", { textContent: `Search all ${n} ${noun(t, n)}` }));
+    const field = make("div", { className: "score-search-field" });
+    field.append(make("label", { htmlFor: id, textContent: t.code === "pitch" ? "Note or MIDI number" : `Find a ${noun(t, 1)}` }));
+    const input = make("input", { type: "search", id, autocomplete: "off", spellcheck: false,
+                                  placeholder: t.code === "pitch" ? "e.g. C4, A#, 60" : "Type to filter" });
+    const count = make("p", { className: "score-search-count" });
+    count.setAttribute("aria-live", "polite");
+    field.append(input, count);
+
+    const order = r.scores.map((p, i) => [p, i]).sort((a, b) => b[0] - a[0]);
+    const tbl = bars(`All ${n} ${noun(t, n)}, highest first`, ["Rank", ...(t.code === "pitch" ? ["Note", "MIDI number", "Frequency"] : [t.name]), "Probability"]);
+    const rows = order.map(([p, i], k) => {
+      const label = r.labels[i], cells = t.code === "pitch" ? pitchCells(label) : [label];
+      const row = barRow(`#${k + 1}`, p, t.multi_label ? p >= r.thresholds[i] : k === 0, cells);
+      if (t.multi_label) withThreshold(row, r.thresholds[i]);
+      tbl.tBodies[0].append(row);
+      return { row, text: cells.join(" ").toLowerCase() };
+    });
+    const empty = make("p", { className: "score-search-empty", hidden: true });
+    const scroll = make("div", { className: "score-search-list" });
+    scroll.append(tbl, empty);
+
+    const filter = () => {
+      const q = input.value.trim().toLowerCase();
+      let shown = 0;
+      for (const { row, text } of rows) {
+        const hit = !q || text.includes(q);
+        row.hidden = !hit;
+        shown += hit;
+      }
+      count.textContent = q ? `Showing ${shown} of ${n}` : `All ${n}, highest first`;
+      empty.hidden = shown > 0;
+      empty.textContent = `No ${noun(t, 1)} matches “${input.value.trim()}”`;
+    };
+    input.addEventListener("input", filter);
+    details.addEventListener("toggle", () => { if (details.open) input.focus(); });
+    filter();
+    details.append(field, scroll);
+    return details;
+  }
+
   function resultBlock(r, t, others) {
     const box = make("div", { className: "result-block" });
     if (others) box.append(make("h3", { textContent: r.display_name }));
@@ -530,33 +1041,29 @@
     }
     const otherSet = new Set(others ? predicted(others, t) : []);
     const only = (label) => others && others.status === "ok" && predicted(r, t).includes(label) && !otherSet.has(label);
+    const k = r.top.length;
+    let tbl;
     if (t.multi_label) {
-      box.append(make("p", { className: "output-sub", textContent: `Tags above the ${r.threshold} threshold` }));
+      box.append(make("p", { className: "output-sub", textContent: "Tags above their threshold" }));
       const chips = make("ul", { className: "chips" });
       for (const tag of r.above_threshold) chips.append(make("li", { textContent: tag, className: only(tag) ? "only-one" : "" }));
-      if (!r.above_threshold.length) chips.append(make("li", { className: "chip-empty", textContent: "None above the threshold" }));
-      box.append(chips, make("p", { className: "output-sub", textContent: "Highest tag scores; the dashed line marks the threshold" }));
-      const tbl = bars("Highest tag scores", ["Tag", "Probability"]);
-      r.top.forEach(({ label, probability }) => {
-        const row = barRow(label, probability, probability >= r.threshold, [], only(label));
-        const line = make("div", { className: "threshold" });
-        line.style.left = `${r.threshold * 100}%`;
-        row.querySelector(".bar-track").append(line);
-        tbl.tBodies[0].append(row);
-      });
-      box.append(tbl);
+      if (!r.above_threshold.length) chips.append(make("li", { className: "chip-empty", textContent: "None above their threshold" }));
+      box.append(chips, make("p", { className: "output-sub", textContent: `Top ${k} tag scores; the dashed line marks each tag’s own threshold` }));
+      tbl = bars(`Top ${k} tag scores`, ["Tag", "Probability"]);
+      r.top.forEach(({ label, index, probability }) =>
+        tbl.tBodies[0].append(withThreshold(barRow(label, probability, probability >= r.thresholds[index], [], only(label)), r.thresholds[index])));
     } else if (t.code === "pitch") {
-      const tbl = bars("Top pitches", ["Note", "MIDI number", "Frequency", "Probability"]);
+      tbl = bars(`Top ${k} pitches`, ["Note", "MIDI number", "Frequency", "Probability"]);
       r.top.forEach(({ label, probability }, i) => {
         const [first, ...rest] = pitchCells(label);
         tbl.tBodies[0].append(barRow(first, probability, i === 0, rest, only(label)));
       });
-      box.append(tbl);
     } else {
-      const tbl = bars(`Top ${t.name.toLowerCase()} predictions`, [t.name, "Probability"]);
+      tbl = bars(`Top ${k} ${t.name.toLowerCase()} predictions`, [t.name, "Probability"]);
       r.top.forEach(({ label, probability }, i) => tbl.tBodies[0].append(barRow(label, probability, i === 0, [], only(label))));
-      box.append(tbl);
     }
+    tbl.classList.add("top-bars");
+    box.append(tbl, scoreSearch(r, t));
     return box;
   }
 
@@ -564,8 +1071,9 @@
     const resp = state.response, t = task(state.task), [a, b] = resp.results;
     const main = $("#output-main");
     main.innerHTML = "";
-    const titles = { genre: "Top genres", tagging: "Tagging", instrument: "Top instrument families", pitch: "Top pitches" };
-    main.append(make("h3", { className: "output-title", textContent: `${titles[t.code] || t.name} (${t.dataset} labels)` }));
+    const k = Math.max(0, ...resp.results.map((r) => r.top?.length || 0));
+    const titles = { genre: `Top ${k} genres`, tagging: "Tagging", instrument: `Top ${k} instrument families`, pitch: `Top ${k} pitches` };
+    main.append(make("h3", { className: "output-title", textContent: `${(k && titles[t.code]) || t.name} (${t.dataset} labels)` }));
     if (b) {
       const grid = make("div", { className: "compare-grid" });
       grid.append(resultBlock(a, t, b), resultBlock(b, t, a));
@@ -581,7 +1089,7 @@
     const inp = resp.input;
     const rows = [
       ["Input", inp.name],
-      ["Analyzed", inp.padded ? `${inp.analyzed_s.toFixed(1)} s, padded to 6.08 s` : `First 6.08 s of ${fmtTime(inp.duration_s)}`],
+      ["Analyzed", `${fmtClock(inp.start_s ?? 0)} – ${fmtClock((inp.start_s ?? 0) + inp.analyzed_s)} of ${fmtTime(inp.duration_s)}${inp.padded ? ", padded to 6.08 s" : ""}`],
       ["Model", resp.results.map((r) => r.display_name).join(" vs ")],
       ["Device", a.device],
       ["Inference time", resp.results.filter((r) => r.inference_ms != null).map((r) => fmtMs(r.inference_ms)).join(" / ") || "–"],
@@ -592,7 +1100,7 @@
 
     el.output.hidden = false;
     animate(el.output, [{ opacity: 0, transform: "translateY(8px)" }, { opacity: 1, transform: "none" }], { duration: 300, easing: EASE_OUT });
-    main.querySelectorAll(".bar").forEach((bar, i) =>
+    main.querySelectorAll(".top-bars .bar").forEach((bar, i) =>
       animate(bar, [{ clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0 0 0)" }], { duration: ms(620), delay: ms(120 + i * 60), easing: EASE_OUT }));
     announce(a.status === "ok" ? `Prediction ready. ${a.top[0].label}, ${pct(a.top[0].probability)}.` : a.message);
   }
@@ -607,9 +1115,8 @@
   const kHz = (r) => `${(r / 1000).toFixed(r % 1000 ? 1 : 0)} kHz`;
   const fmtHz = (f) => (f >= 1000 ? `${(f / 1000).toFixed(f >= 10000 ? 0 : 1)} kHz` : `${Math.round(f)} Hz`);
   const dbfs = (v) => (v > 1e-6 ? `${(20 * Math.log10(v)).toFixed(1)} dBFS` : "silent");
-  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
   const PENDING = "After this step runs";
-  let detailKey = "", playToken = 0;
+  let detailKey = "";
 
   // rows: [label, value]; value null/undefined = not available yet, false = leave the row out.
   function facts(rows) {
@@ -680,13 +1187,13 @@
   }
 
   // ---- drawing helpers for the inspector ----
-  function channelLevels(buffer, seconds) {
-    const n = Math.min(buffer.length, Math.round(seconds * buffer.sampleRate));
+  function channelLevels(buffer, seconds, offset = 0) {
+    const a = Math.round(offset * buffer.sampleRate), z = Math.min(buffer.length, a + Math.round(seconds * buffer.sampleRate));
     return Array.from({ length: buffer.numberOfChannels }, (_, c) => {
       const d = buffer.getChannelData(c);
       let peak = 0, sum = 0;
-      for (let i = 0; i < n; i++) { const v = d[i]; sum += v * v; if (Math.abs(v) > peak) peak = Math.abs(v); }
-      return { peak, rms: Math.sqrt(sum / Math.max(1, n)) };
+      for (let i = a; i < z; i++) { const v = d[i]; sum += v * v; if (Math.abs(v) > peak) peak = Math.abs(v); }
+      return { peak, rms: Math.sqrt(sum / Math.max(1, z - a)) };
     });
   }
 
@@ -698,15 +1205,16 @@
     return { start: clamp(best - len / 2, 0, Math.max(0, n - len)), len };
   }
 
-  function drawResample(canvas, c, ex) {
+  // Times are relative to the window start; the decoded line is read from the clip at `offset` + t.
+  function drawResample(canvas, c, ex, offset = 0) {
     const { ctx, w, h, dpr } = fitCanvas(canvas);
     const b = c.buffer, sr = b.sampleRate, t0 = ex.start / DSP.SR, t1 = (ex.start + ex.len - 1) / DSP.SR;
     const chans = Array.from({ length: b.numberOfChannels }, (_, k) => b.getChannelData(k));
     const line = [];
-    for (let s = Math.floor(t0 * sr); s <= Math.ceil(t1 * sr) && s < b.length; s++) {
+    for (let s = Math.floor((offset + t0) * sr); s <= Math.ceil((offset + t1) * sr) && s < b.length; s++) {
       let v = 0;
       for (const ch of chans) v += ch[s];
-      line.push([s / sr, v / chans.length]);
+      line.push([s / sr - offset, v / chans.length]);
     }
     const dots = Array.from({ length: ex.len }, (_, k) => [(ex.start + k) / DSP.SR, c.mono[ex.start + k] || 0]);
     let lo = Infinity, hi = -Infinity;
@@ -784,7 +1292,8 @@
     });
   }
 
-  // Bars in the given order; hover index highlighted; optional dashed threshold (values are 0–1).
+  // Bars in the given order; hover index highlighted; optional dashed threshold (values are 0–1):
+  // one number draws a line across, an array (same order as values) a tick over each bar.
   function drawScoreChart(canvas, values, { hover = -1, threshold = null, top = 1 } = {}) {
     const { ctx, w, h, dpr } = fitCanvas(canvas);
     const best = values.indexOf(Math.max(...values)), gap = values.length > 60 ? 0 : dpr;
@@ -794,26 +1303,25 @@
       ctx.fillStyle = i === hover ? "#2A1F1D" : i === best ? "#6E1D1D" : "#C9A39B";
       ctx.fillRect(i * (bw + gap), h - bh, Math.max(1, bw), bh);
     });
-    if (threshold != null) {
+    if (Array.isArray(threshold)) {
+      ctx.strokeStyle = "#5E4B46"; ctx.lineWidth = 1.5 * dpr;
+      threshold.forEach((th, i) => {
+        const y = h - (th / top) * H;
+        ctx.beginPath(); ctx.moveTo(i * (bw + gap), y); ctx.lineTo(i * (bw + gap) + Math.max(1, bw), y); ctx.stroke();
+      });
+    } else if (threshold != null) {
       const y = h - (threshold / top) * H;
       ctx.strokeStyle = "#5E4B46"; ctx.lineWidth = 1.5 * dpr; ctx.setLineDash([5 * dpr, 4 * dpr]);
       ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); ctx.setLineDash([]);
     }
   }
 
-  function playWindow(button) {
-    const c = state.clip, end = Math.min(WINDOW_SECONDS, c.duration), token = ++playToken;
-    el.player.currentTime = 0;
+  // Switches the file card's player to "Selection" and plays the window from its start.
+  function playWindow() {
+    el.form.querySelector('input[name="listen"][value="selection"]').checked = true;
+    el.player.currentTime = state.clip.sel.start;
+    movePlayhead(state.clip.sel.start);
     el.player.play();
-    button.textContent = "Playing the analysed part…";
-    const done = () => { if (token === playToken) button.textContent = "Play the part the model hears"; };
-    const watch = () => {
-      if (token !== playToken || el.player.paused) return done();
-      if (el.player.currentTime >= end - 0.02) { el.player.pause(); return done(); }
-      requestAnimationFrame(watch);
-    };
-    el.player.addEventListener("seeking", () => { if (token === playToken) { playToken++; button.textContent = "Play the part the model hears"; } }, { once: true });
-    requestAnimationFrame(watch);
   }
 
   // ---- one renderer per step; each builds the panel from the viewer's own clip ----
@@ -844,63 +1352,64 @@
     },
 
     decode(body) {
-      const c = state.clip, seconds = Math.min(c.duration, WINDOW_SECONDS), stereo = c.channels > 1 && c.buffer.numberOfChannels > 1;
-      const levels = (c.cache.levels ||= channelLevels(c.buffer, seconds));
+      const c = state.clip, seconds = c.sel.length, stereo = c.channels > 1 && c.buffer.numberOfChannels > 1;
+      const levels = (c.cache.levels ||= channelLevels(c.buffer, seconds, c.sel.start));
       const ex = (c.cache.excerpt ||= loudestExcerpt(c.mono, seconds));
       const canvas = make("canvas", { className: "detail-canvas resample-canvas" });
       canvas.setAttribute("aria-hidden", "true");
-      const at = (ex.start / DSP.SR).toFixed(2), perMs = (r) => num((r * 2) / 1000);
+      const at = fmtClock(c.sel.start + ex.start / DSP.SR), perMs = (r) => num((r * 2) / 1000);
       body.append(block("detail-grid",
         block("detail-figure", canvas,
           legend([["key-line", `Decoded audio (${kHz(c.buffer.sampleRate)} samples)`], ["key-dot", "16 kHz samples the model gets"]]),
-          figCaption(`2 ms around the loudest moment (${at} s): ${perMs(c.rate)} samples at ${kHz(c.rate)} become ${perMs(DSP.SR)} at 16 kHz.`)),
+          figCaption(`2 ms around the window’s loudest moment (${at}): ${perMs(c.rate)} samples at ${kHz(c.rate)} become ${perMs(DSP.SR)} at 16 kHz.`)),
         facts([
           ["From", `${kHz(c.rate)} ${stereo ? "stereo" : "mono"}`],
           ["To", "16 kHz mono"],
           ["Resampling", `16,000 / ${num(c.rate)} = ${(DSP.SR / c.rate).toFixed(3)} of the samples`],
-          ["Samples", `${num(c.rate * seconds)} per channel → ${num(DSP.SR * seconds)}`],
+          ["Samples", `${num(c.rate * seconds)} per channel → ${num(DSP.SR * seconds)}${seconds < WINDOW_SECONDS - 0.005 ? " (the rest is silence)" : ""}`],
           ["Channels", stereo ? "Left and right averaged: (L + R) / 2" : "Already mono, kept as is"],
           ...levels.slice(0, 2).map((l, k) => [stereo ? (k ? "Right level" : "Left level") : "Level", `peak ${dbfs(l.peak)}, RMS ${dbfs(l.rms)}`]),
           ["Server decode", serverPart("decode") ? fmtMs(state.response.input.decode_ms) : null],
         ])));
       body.append(para("The file is decoded to raw samples, the channels are averaged to mono, and the audio is resampled to 16 kHz, the rate M2D was trained on. Above 8 kHz is lost, which is fine: the model only looks up to 8 kHz. The plot is the browser’s own decode; the server does the same with soundfile and torchaudio."));
-      drawResample(canvas, c, ex);
+      drawResample(canvas, c, ex, c.sel.start);
     },
 
     window(body) {
-      const c = state.clip, long = c.duration > WINDOW_SECONDS, frac = Math.min(1, WINDOW_SECONDS / c.duration);
+      const c = state.clip, { start, length } = c.sel, end = start + length, pad = WINDOW_SECONDS - length;
+      const before = start, after = Math.max(0, c.duration - end), padded = pad > 0.005, dropped = before + after > 0.005;
       const canvas = make("canvas", { className: "detail-canvas window-canvas" });
       canvas.setAttribute("aria-hidden", "true");
-      const track = block("window-wave", canvas);
-      if (!long) canvas.style.width = `${(c.duration / WINDOW_SECONDS) * 100}%`;
-      const bar = make("div", { className: "window-bar" });
-      const kept = make("span", { className: "seg-kept" }), rest = make("span", { className: long ? "seg-dropped" : "seg-padded" });
-      kept.style.flexGrow = String(long ? WINDOW_SECONDS : c.duration);
-      rest.style.flexGrow = String(long ? c.duration - WINDOW_SECONDS : WINDOW_SECONDS - c.duration);
-      bar.append(kept, rest);
+      const segs = (parts) => {
+        const bar = make("div", { className: "window-bar" });
+        for (const [cls, sec] of parts) if (sec > 0.005) { const sp = make("span", { className: cls }); sp.style.flexGrow = String(sec); bar.append(sp); }
+        return bar;
+      };
       const zoom = make("canvas", { className: "detail-canvas window-zoom" });
       zoom.setAttribute("aria-hidden", "true");
       const play = make("button", { type: "button", className: "button button-secondary detail-play", textContent: "Play the part the model hears" });
-      play.addEventListener("click", () => playWindow(play));
+      play.addEventListener("click", playWindow);
       const inp = serverPart("window") ? state.response.input : null;
       body.append(block("detail-grid",
-        block("detail-figure", track, bar,
-          legend(long ? [["key-kept", "Kept: 0–6.08 s"], ["key-dropped", `Dropped: ${(c.duration - WINDOW_SECONDS).toFixed(2)} s`]]
-                      : [["key-kept", `Your clip: ${c.duration.toFixed(2)} s`], ["key-padded", `Silence added: ${(WINDOW_SECONDS - c.duration).toFixed(2)} s`]]),
-          ...(long ? [make("p", { className: "detail-label", textContent: "Zoomed in: the 6.08 s that are kept" }), zoom] : []),
+        block("detail-figure",
+          make("p", { className: "detail-label", textContent: `Your clip (${fmtTime(c.duration)})` }), block("window-wave", canvas),
+          segs([["seg-dropped", before], ["seg-kept", length], ["seg-dropped", after]]),
+          make("p", { className: "detail-label", textContent: "What the model gets: one 6.08-s window" }), zoom,
+          segs([["seg-kept", length], ["seg-padded", pad]]),
+          legend([["key-kept", `Window: ${fmtClock(start)} – ${fmtClock(end)}`], ...(dropped ? [["key-dropped", "Not analysed"]] : []), ...(padded ? [["key-padded", "Silence added"]] : [])]),
           play),
         facts([
           ["Clip length", `${c.duration.toFixed(2)} s (${fmtTime(c.duration)})`],
-          ["Kept", long ? `0–6.08 s, ${pct(frac)} of the clip` : `All ${c.duration.toFixed(2)} s`],
-          long ? ["Dropped", `${(c.duration - WINDOW_SECONDS).toFixed(2)} s after 6.08 s`]
-               : ["Padded", `${(WINDOW_SECONDS - c.duration).toFixed(2)} s of silence (${num((WINDOW_SECONDS - c.duration) * DSP.SR)} zero samples)`],
+          ["Window", `${fmtClock(start)} – ${fmtClock(end)} (${length.toFixed(2)} s)`],
+          ["Not analysed", dropped ? `${(before + after).toFixed(2)} s of the clip (${pct((before + after) / c.duration)})` : false],
+          ["Padded", padded ? `${pad.toFixed(2)} s of silence (${num(pad * DSP.SR)} zero samples)` : false],
           ["Model input", "97,280 samples at 16 kHz"],
           ["Frames", "608 frames of 10 ms"],
-          ["Server", inp ? `${inp.analyzed_s.toFixed(2)} s analysed${inp.padded ? ", padded to 6.08 s" : ""}` : null],
+          ["Server", inp ? `${inp.analyzed_s.toFixed(2)} s from ${fmtClock(inp.start_s ?? 0)}${inp.padded ? ", padded to 6.08 s" : ""}` : null],
         ])));
-      body.append(para("M2D reads one fixed window of 6.08 s. Longer clips are cut after it; shorter ones are padded with silence, so the model always gets exactly 97,280 samples."));
-      drawWave(canvas, c.buffer, { colourA: "#6E1D1D", colourB: "#CDBFBA", split: frac, bar: 2, gap: 1 });
-      if (long) drawWave(zoom, c.buffer, { seconds: WINDOW_SECONDS, colourA: "#6E1D1D", bar: 2, gap: 1 });
+      body.append(para("M2D reads one fixed window of 6.08 s. You choose where it sits on the waveform above (the first 6.08 s unless you move it) and can make it shorter; anything shorter than 6.08 s is padded with silence, so the model always gets exactly 97,280 samples."));
+      drawWave(canvas, c.buffer, { colourA: "#6E1D1D", colourB: "#CDBFBA", range: [start / c.duration, end / c.duration], bar: 2, gap: 1 });
+      drawWave(zoom, c.buffer, { seconds: WINDOW_SECONDS, offset: start, keep: length, colourA: "#6E1D1D", bar: 2, gap: 1 });
     },
 
     logmel(body) {
@@ -918,8 +1427,9 @@
         const m = centres.findIndex((x) => x >= f);
         tick(fmtHz(f), (m + 0.5) / M);
       }
+      const t0 = c.sel.start, at = (frame) => (t0 + frame * 0.01).toFixed(2);
       const xAxis = make("div", { className: "mel-x" });
-      for (const t of ["0 s", "2 s", "4 s", "6.08 s"]) xAxis.append(make("span", { textContent: t }));
+      for (const t of [0, 2, 4, 6.08]) xAxis.append(make("span", { textContent: t0 ? `${(t0 + t).toFixed(2)} s` : `${t} s` }));
       const readout = make("p", { className: "mel-readout" });
       const plot = block("mel-inspect", yAxis, block("mel-plot", big), profile, make("span"), xAxis);
 
@@ -939,7 +1449,7 @@
           ["FFT", "512 points → 257 frequency bins"],
           ["Mel filters", "80 bands, 50 Hz – 8 kHz"],
           ["Output", "80 × 608 = 48,640 values"],
-          ["Loudest column", `${(loudFrame * 0.01).toFixed(2)} s, strongest near ${fmtHz(centres[loudBand])}`],
+          ["Loudest column", `${at(loudFrame)} s, strongest near ${fmtHz(centres[loudBand])}`],
           ["Server time", r ? fmtMs(r.timings?.logmel_ms) : null],
         ])));
       body.append(para("Each column is a 25-ms slice of your clip, taken every 10 ms; each row is the energy in one mel band. Mel bands are spaced the way we hear pitch: narrow at low frequencies, wide at high ones. This picture is computed in your browser with M2D’s settings; the server computes its own copy, normalised the way M2D expects, and that is what the model sees."));
@@ -960,7 +1470,7 @@
           p.ctx.fillRect(0, p.h - (m + 1) * bh, Math.max(1, v * p.w), Math.max(1, bh - (bh > 3 ? 1 : 0)));
         }
         const v = c.mel[band * F + frame];
-        readout.textContent = `${(frame * 0.01).toFixed(2)} s · band ${band + 1} of 80, centred at ${fmtHz(centres[band])} · ${(v * 10 / Math.LN10).toFixed(1)} dB (relative)`;
+        readout.textContent = `${at(frame)} s${frame * 0.01 >= c.sel.length ? " (padding)" : ""} · band ${band + 1} of 80, centred at ${fmtHz(centres[band])} · ${(v * 10 / Math.LN10).toFixed(1)} dB (relative)`;
       };
       const pick = (e) => {
         const rect = big.getBoundingClientRect();
@@ -1048,9 +1558,8 @@
         const order = r.scores.map((p, i) => [p, i]).sort((a, b) => b[0] - a[0]);
         const tbl = bars(`All ${n} scores`, [t.name, "Probability"]);
         order.forEach(([p, i], k) => {
-          const row = barRow(label(r.labels[i]), p, t.multi_label ? p >= r.threshold : k === 0);
-          if (t.multi_label) { const l = make("div", { className: "threshold" }); l.style.left = `${r.threshold * 100}%`; row.querySelector(".bar-track").append(l); }
-          tbl.tBodies[0].append(row);
+          const row = barRow(label(r.labels[i]), p, t.multi_label ? p >= r.thresholds[i] : k === 0);
+          tbl.tBodies[0].append(t.multi_label ? withThreshold(row, r.thresholds[i]) : row);
         });
         fig.append(make("p", { className: "detail-label", textContent: `All ${n} ${t.multi_label ? "tags" : "classes"}, highest first` }), tbl);
       } else {
@@ -1061,7 +1570,7 @@
         chart.setAttribute("aria-hidden", "true");
         const read = make("p", { className: "mel-readout" });
         const show = (k) => {
-          drawScoreChart(chart, vals, { hover: k, threshold: t.multi_label ? r.threshold : null, top });
+          drawScoreChart(chart, vals, { hover: k, threshold: t.multi_label ? idx.map((i) => r.thresholds[i]) : null, top });
           const i = idx[k >= 0 ? k : 0];
           read.textContent = `${label(r.labels[i])}: ${pct(r.scores[i])}${k < 0 ? " (highest)" : ""}`;
         };
@@ -1070,7 +1579,7 @@
           show(clamp(Math.floor(((e.clientX - rect.left) / rect.width) * n), 0, n - 1));
         });
         chart.addEventListener("pointerleave", () => show(-1));
-        fig.append(make("p", { className: "detail-label", textContent: `All ${n} ${t.multi_label ? "tags" : "classes"}, ${sorted ? "highest first" : "in MIDI order"}${t.multi_label ? "; dashed line = threshold" : ""}` }), chart, read);
+        fig.append(make("p", { className: "detail-label", textContent: `All ${n} ${t.multi_label ? "tags" : "classes"}, ${sorted ? "highest first" : "in MIDI order"}${t.multi_label ? "; ticks = each tag’s threshold" : ""}` }), chart, read);
         body.append(block("detail-grid", fig, probeFacts(r, t, n)), explain);
         show(-1);
         return;
@@ -1084,9 +1593,9 @@
       ["Task", `${t.name} (${t.dataset})`],
       [t.multi_label ? "Tags" : "Classes", num(n)],
       ["Weights", `${num(n)} × 3,840 + ${num(n)} = ${num(n * 3841)} numbers`],
-      ["Output", t.multi_label ? `Sigmoid per tag, on above ${r.threshold}` : "Softmax: scores add up to 100%"],
+      ["Output", t.multi_label ? `Sigmoid per tag; each tag has its own threshold (${Math.min(...r.thresholds).toFixed(2)}–${Math.max(...r.thresholds).toFixed(2)})` : "Softmax: scores add up to 100%"],
       ["Top prediction", `${t.code === "pitch" ? pitchCells(r.top[0].label).slice(0, 2).join(", ") : r.top[0].label}, ${pct(r.top[0].probability)}`],
-      t.multi_label ? ["Tags on", r.above_threshold.length ? r.above_threshold.join(", ") : "None above the threshold"] : ["Runner-up", r.top[1] ? `${r.top[1].label}, ${pct(r.top[1].probability)}` : false],
+      t.multi_label ? ["Tags on", r.above_threshold.length ? r.above_threshold.join(", ") : "None above their threshold"] : ["Runner-up", r.top[1] ? `${r.top[1].label}, ${pct(r.top[1].probability)}` : false],
       ["Probe time", fmtMs(r.timings?.probe_ms)],
     ]);
   }
@@ -1117,7 +1626,8 @@
   }
 
   function lock(on) {
-    el.form.querySelectorAll("input").forEach((r) => { if (r.type !== "file") r.disabled = on || (r.name === "model" && !model(r.value)?.loaded); });
+    el.form.querySelectorAll("input").forEach((r) => { if (r.type !== "file" && r.name !== "listen") r.disabled = on || (r.name === "model" && !model(r.value)?.loaded); });
+    $("#sel-box").setAttribute("aria-disabled", String(on));
     el.run.setAttribute("aria-busy", String(on));
     el.run.textContent = on ? "Running…" : "Run prediction";
   }
@@ -1143,6 +1653,8 @@
     fd.append("task", state.task);
     fd.append("model", state.model);
     fd.append("compare", el.compare.checked ? "true" : "false");
+    fd.append("start", state.clip.sel.start.toFixed(3));
+    fd.append("length", state.clip.sel.length.toFixed(3));
     if (state.clip.sample) fd.append("sample", state.clip.sample.code);
     else fd.append("file", state.clip.file, state.clip.name);
     return fetch("/api/predict", { method: "POST", body: fd }).then(async (r) => {
@@ -1158,6 +1670,7 @@
     if (!state.clip) { showError("Add a WAV or MP3 clip first."); el.fileInput.focus(); return; }
     if (!model(state.model)?.loaded) { showError("This model is not available on the server yet."); return; }
     el.player.pause();
+    await flushSelection();
     resetRun();
     el.error.textContent = "";
     const id = state.runId;
@@ -1205,6 +1718,7 @@
     buildSteps();
     bindDrop();
     bindPlayer();
+    bindSelection();
     el.form.addEventListener("submit", run);
     el.form.addEventListener("change", (e) => {
       if (e.target.name === "task") state.task = e.target.value;
@@ -1213,6 +1727,7 @@
       if (!state.running) resetRun();
     });
     $("#group-filter").addEventListener("change", loadResults);
+    $("#details-model").addEventListener("change", (e) => openDetails(e.target.value, rd.task));
     window.addEventListener("hashchange", showView);
     if (recordMode) document.addEventListener("keydown", (e) => { if ((e.key === "r" || e.key === "R") && !e.ctrlKey && !e.metaKey && !e.altKey) fullReset(); });
     window.addEventListener("resize", () => { drawFileWave(); if (state.clip) movePlayhead(el.player.currentTime); refreshDetail(true); });

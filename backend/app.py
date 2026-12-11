@@ -4,7 +4,9 @@ Run from the repository root:
     python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
 """
 import asyncio
+import json
 import logging
+import math
 import sys
 import time
 import uuid
@@ -20,6 +22,7 @@ from sqlalchemy import select
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vox import config, db  # noqa: E402
 from vox.audio import AudioError, check_upload, load_window  # noqa: E402
+from vox.results import METRIC_LABELS, ordered_metrics, summarise  # noqa: E402
 from vox.service import Dashboard, safe_join  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -137,6 +140,7 @@ def create_app(Session=None, dashboard: Dashboard | None = None, serve_frontend:
             ts = s.scalars(select(db.Task).order_by(db.Task.sort_order)).all()
             rows = s.scalars(select(db.EvaluationResult)).all()
             by = {(r.model_id, r.task_id): r for r in rows}
+            detailed = set(s.execute(select(db.EvaluationRun.model_id, db.EvaluationRun.task_id).distinct()).all())
             music = [t for t in ts if t.in_music_score]
             out_models = []
             for m in ms:
@@ -145,14 +149,33 @@ def create_app(Session=None, dashboard: Dashboard | None = None, serve_frontend:
                 score = round(sum(vals) / len(vals), 2) if music and len(vals) == len(music) else None
                 if any(cells.values()):
                     out_models.append({"code": m.code, "name": m.display_name, "group": m.group,
-                                       "music_score": score, "results": cells})
+                                       "music_score": score, "results": cells,
+                                       "detailed": [t.code for t in ts if (m.id, t.id) in detailed]})
             return {"tasks": [{"code": t.code, "name": t.name, "dataset": t.dataset, "metric": t.metric,
                                "in_music_score": t.in_music_score, "note": t.note} for t in ts],
                     "models": out_models}
 
+    @app.get("/api/results/{model}/{task}")
+    def result_details(model: str, task: str):
+        """Every metric, seed and training curve behind one cell of the results table."""
+        with state["Session"]() as s:
+            m = s.scalar(select(db.Model).where(db.Model.code == model))
+            t = s.scalar(select(db.Task).where(db.Task.code == task))
+            if m is None or t is None:
+                raise HTTPException(404, "Unknown model or task.")
+            runs = s.scalars(select(db.EvaluationRun).where(db.EvaluationRun.model_id == m.id,
+                                                            db.EvaluationRun.task_id == t.id)
+                             .order_by(db.EvaluationRun.seed)).all()
+            if not runs:
+                raise HTTPException(404, "No detailed results for this model and task.")
+            summary = _result(s.scalar(select(db.EvaluationResult).where(db.EvaluationResult.model_id == m.id,
+                                                                         db.EvaluationResult.task_id == t.id)))
+        return _details(m, t, runs, summary)
+
     @app.post("/api/predict")
     async def predict(task: str = Form(...), model: str = Form("further"), compare: bool = Form(False),
-                      sample: str | None = Form(None), file: UploadFile | None = File(None)):
+                      sample: str | None = Form(None), file: UploadFile | None = File(None),
+                      start: float = Form(0.0), length: float = Form(config.WINDOW_SECONDS)):
         dash, worker = state["dash"], state["worker"]
         with state["Session"]() as s:
             t = s.scalar(select(db.Task).where(db.Task.code == task, db.Task.in_demo))
@@ -182,7 +205,12 @@ def create_app(Session=None, dashboard: Dashboard | None = None, serve_frontend:
             else:
                 raise AudioError("Add a WAV or MP3 clip first.")
 
-            clip = await run_in_threadpool(load_window, path)
+            if not (math.isfinite(start) and math.isfinite(length)) or start < 0:
+                raise AudioError("The selected window is not valid.")
+            if not config.MIN_WINDOW_SECONDS - 1e-6 <= length <= config.WINDOW_SECONDS + 1e-6:
+                raise AudioError(f"The window must be between {config.MIN_WINDOW_SECONDS:g} and "
+                                 f"{config.WINDOW_SECONDS:g} seconds long.")
+            clip = await run_in_threadpool(load_window, path, config.WINDOW_SECONDS, start, length)
 
             def job():
                 return [dash.run(mm, t, clip) for mm in run_models]
@@ -194,6 +222,7 @@ def create_app(Session=None, dashboard: Dashboard | None = None, serve_frontend:
                 "input": {"name": name, "source": source, "duration_s": round(clip.duration_s, 2),
                           "sample_rate": clip.sample_rate, "channels": clip.channels,
                           "analyzed_s": round(clip.analyzed_s, 2), "padded": clip.padded,
+                          "start_s": round(clip.start_s, 3), "window_s": round(clip.window_s, 3),
                           "decode_ms": round(clip.decode_ms, 1)},
                 "queue_position": ahead,
                 "results": outputs,
@@ -225,6 +254,40 @@ def _result(r):
     if r is None:
         return None
     return {"mean": r.mean, "std": r.std, "ci_low": r.ci_low, "ci_high": r.ci_high, "n_seeds": r.n_seeds}
+
+
+def _details(m: db.Model, t: db.Task, runs, summary) -> dict:
+    parsed = [{"seed": r.seed, "best_epoch": r.best_epoch, "epochs_run": r.epochs_run, "seconds": r.seconds,
+               "protocol": r.protocol, "n_classes": r.n_classes, "sizes": json.loads(r.sizes),
+               "test": json.loads(r.test), "valid": json.loads(r.valid), "history": json.loads(r.history)}
+              for r in runs]
+    keys = ordered_metrics({k for r in parsed for k in r["test"]}, t.metric)
+    pct = lambda v: None if v is None else round(v * 100, 2)  # noqa: E731
+
+    def stats(split, k):
+        vals = [r[split][k] * 100 for r in parsed if k in r[split]]
+        return summarise(vals) if vals else None
+
+    metrics = [{"key": k, "label": METRIC_LABELS.get(k, k), "primary": k == t.metric,
+                "test": stats("test", k), "valid": stats("valid", k)} for k in keys]
+    curve_key = f"valid_{t.metric}"
+    curves = [{"seed": r["seed"], "best_epoch": r["best_epoch"],
+               "points": [[h["epoch"], pct(h[curve_key])] for h in r["history"] if h.get(curve_key) is not None]}
+              for r in parsed]
+    first = parsed[0]
+    return {
+        "model": {"code": m.code, "name": m.display_name, "group": m.group},
+        "task": {"code": t.code, "name": t.name, "dataset": t.dataset, "metric": t.metric,
+                 "metric_label": METRIC_LABELS.get(t.metric, t.metric), "size": t.size_label,
+                 "in_music_score": t.in_music_score, "note": t.note},
+        "summary": summary,
+        "facts": {"classes": first["n_classes"], "protocol": first["protocol"], **first["sizes"]},
+        "metrics": metrics,
+        "runs": [{"seed": r["seed"], "best_epoch": r["best_epoch"], "epochs_run": r["epochs_run"],
+                  "seconds": r["seconds"], "test": {k: pct(r["test"].get(k)) for k in keys},
+                  "valid": {k: pct(r["valid"].get(k)) for k in keys}} for r in parsed],
+        "curves": {"metric_label": f"Validation {METRIC_LABELS.get(t.metric, t.metric)}", "seeds": curves},
+    }
 
 
 app = create_app()
