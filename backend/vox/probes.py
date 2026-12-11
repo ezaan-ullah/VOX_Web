@@ -21,18 +21,23 @@ class Probe:
     scale: np.ndarray         # (3840,)
     labels: list[str]
     multi_label: bool         # tagging: sigmoid per tag; otherwise softmax over classes
+    thresholds: np.ndarray | None = None  # (classes,) per-tag cut-offs tuned in training (tagging only)
 
     @classmethod
     def load(cls, path) -> "Probe":
         d = torch.load(str(path), map_location="cpu", weights_only=True)
+        thr = d.get("thresholds")
         return cls(d["weight"].numpy(), d["bias"].numpy(), d["mean"].numpy(), d["scale"].numpy(),
-                   list(d["labels"]), bool(d["multi_label"]))
+                   list(d["labels"]), bool(d["multi_label"]), None if thr is None else thr.numpy())
 
     def save(self, path) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"weight": torch.from_numpy(self.weight), "bias": torch.from_numpy(self.bias),
-                    "mean": torch.from_numpy(self.mean), "scale": torch.from_numpy(self.scale),
-                    "labels": list(self.labels), "multi_label": self.multi_label}, str(path))
+        d = {"weight": torch.from_numpy(self.weight), "bias": torch.from_numpy(self.bias),
+             "mean": torch.from_numpy(self.mean), "scale": torch.from_numpy(self.scale),
+             "labels": list(self.labels), "multi_label": self.multi_label}
+        if self.thresholds is not None:
+            d["thresholds"] = torch.from_numpy(np.asarray(self.thresholds))
+        torch.save(d, str(path))
 
     def probabilities(self, embedding: np.ndarray) -> np.ndarray:
         x = (embedding.astype(np.float64) - self.mean) / self.scale

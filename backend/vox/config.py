@@ -22,7 +22,9 @@ ALLOWED_EXTENSIONS = {"wav", "mp3"}
 SAMPLE_RATE = 16_000
 WINDOW_SECONDS = 6.08          # one M2D input window
 WINDOW_FRAMES = 608            # 10 ms frames in that window
+MIN_WINDOW_SECONDS = 1.0       # shortest selection a visitor can analyse (padded to one window)
 UPLOAD_MAX_AGE_SECONDS = 10 * 60
+TOP_K = 10                     # results listed per prediction; every score is still returned
 
 # "cuda" if available, otherwise "cpu"; set VOX_DEVICE=cpu to force the CPU.
 DEVICE = os.environ.get("VOX_DEVICE", "auto")

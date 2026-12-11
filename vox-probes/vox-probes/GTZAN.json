@@ -1,0 +1,39 @@
+{
+ "weight": "m2d_vit_base-80x608p16x16-221006-mr7/checkpoint-300.pth",
+ "weight_sha256": "39c8bbe6f6949b1e0c13b9e46838da19479d034a22c66e370667dd5a97d14a8e",
+ "m2d_commit": "3d0c4de9447c404a8d3f9f37e04f53bc902e09b3",
+ "repo_commit": "8daf3d3e0b7fd2fded0be8fdb4ea7125a2fba865",
+ "trained_at": "2026-12-10 22:58:38",
+ "task": "GTZAN",
+ "protocol": "evar",
+ "seed": 46,
+ "best_epoch": 125,
+ "metric": "accuracy",
+ "valid": {
+  "accuracy": 0.7868020304568528,
+  "balanced_accuracy": 0.7920846523468007,
+  "macro_precision": 0.7836708676628031,
+  "macro_f1": 0.7766872174285442
+ },
+ "test": {
+  "accuracy": 0.8551724137931035,
+  "balanced_accuracy": 0.8590552041838194,
+  "macro_precision": 0.8548681187905325,
+  "macro_f1": 0.8519570051608072
+ },
+ "unit_sec": 30.0,
+ "a0_test": 0.8551724137931035,
+ "classes": [
+  "blues",
+  "classical",
+  "country",
+  "disco",
+  "hiphop",
+  "jazz",
+  "metal",
+  "pop",
+  "reggae",
+  "rock"
+ ],
+ "file": "GTZAN.pt"
+}

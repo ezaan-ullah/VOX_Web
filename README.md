@@ -48,6 +48,16 @@ The server uses the GPU when there is one, otherwise the CPU. For a video take, 
 
 The encoder works out of the box. Each task also needs a **linear probe** trained on that task's dataset, the same probes as the study's evaluation. Until a probe is registered, the page says "No classifier yet" and never shows invented scores.
 
+**Ready-made probes.** The original M2D's four probes are in `vox-probes/vox-probes/` (`GTZAN.pt`, `MTT.pt`, `NSynthI.pt`, `NSynthP.pt`). Register them all at once, then restart the server:
+
+```sh
+python backend\scripts\manage.py import-probes vox-probes\vox-probes --model original
+```
+
+Every file is checked first; nothing is imported if any file is wrong. MTT's per-tag thresholds are kept, so each tag switches on at its own threshold. The Demo lists the top 10 results, and **Search all scores** under them lists every class.
+
+**Probes from your own EVAR runs:**
+
 1. In EVAR (`nttcslab/eval-audio-repr`), run the linear evaluation **with saving switched on**. This writes `weight_params.pth` to the log folder:
    ```sh
    python lineareval.py config/m2d.yaml gtzan weight_file=/path/to/checkpoint-300.pth --save=True
@@ -81,13 +91,19 @@ The landing page shows the project's progress (experiments E1–E10, research qu
 
 ## Results tab
 
-The A0 baseline (EVAR linear probe, from the progress report) is in `data/a0_results.csv`. Load it once on a new database:
+The A0 baseline (original M2D, EVAR linear probe, seeds 42–47) comes as per-seed result files in `vox-probes/vox-probes/a0_evar_seeds.zip`. Load them once on a new database:
 
 ```sh
-python backend\scripts\manage.py import-results data\a0_results.csv
+python backend\scripts\manage.py import-runs vox-probes\vox-probes\a0_evar_seeds.zip --model original
 ```
 
-Later results are imported the same way:
+This fills both parts of the tab:
+- **Per-task table:** each task's score (mean, standard deviation, 95% t-interval), recomputed from its seeds. It reproduces `data/a0_results.csv`.
+- **Detailed results:** for each task, every test and validation metric, a per-seed table, the spread of the seeds, the training curves and the dataset sizes. Click a score in the table to open it.
+
+`import-runs` reads `seed*.json` from a zip or a folder (EVAR task names `GTZAN`, `MTT`, `NSynthI`, `NSynthP`, `FMA-small`). Use `--model further` for the further pre-trained runs. Every file is checked first; nothing is imported if any file is wrong.
+
+Results that only exist as summary numbers (for example the reference models) are imported from a CSV instead:
 
 ```sh
 python backend\scripts\manage.py import-results results.csv
@@ -106,7 +122,8 @@ CSV columns: `model,task,mean,std,ci_low,ci_high,n_seeds`.
 | GET | `/api/models`, `/api/tasks`, `/api/samples` | what the Demo tab can offer |
 | GET | `/api/samples/{code}/audio` | a bundled sample clip |
 | POST | `/api/predict` | form fields `task`, `model`, `compare`, and `file` or `sample`; returns top labels, all scores, the embedding, measured timings, device and queue position |
-| GET | `/api/results?group=` | scores and the music score per model |
+| GET | `/api/results?group=` | scores and the music score per model, and which cells have detailed results |
+| GET | `/api/results/{model}/{task}` | every metric, the per-seed results, the training curves and the dataset sizes behind one score |
 
 ## Privacy
 

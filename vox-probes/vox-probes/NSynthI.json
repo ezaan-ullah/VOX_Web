@@ -1,0 +1,40 @@
+{
+ "weight": "m2d_vit_base-80x608p16x16-221006-mr7/checkpoint-300.pth",
+ "weight_sha256": "39c8bbe6f6949b1e0c13b9e46838da19479d034a22c66e370667dd5a97d14a8e",
+ "m2d_commit": "3d0c4de9447c404a8d3f9f37e04f53bc902e09b3",
+ "repo_commit": "44d34459da61781f3f968b462bea46a15614dfb0",
+ "trained_at": "2026-12-11 03:33:45",
+ "task": "NSynthI",
+ "protocol": "evar",
+ "seed": 44,
+ "best_epoch": 85,
+ "metric": "accuracy",
+ "valid": {
+  "accuracy": 0.758005994636378,
+  "balanced_accuracy": 0.7731890350885162,
+  "macro_precision": 0.6987636178793626,
+  "macro_f1": 0.6944008239878265
+ },
+ "test": {
+  "accuracy": 0.760986328125,
+  "balanced_accuracy": 0.7669169286379415,
+  "macro_precision": 0.7059618121793558,
+  "macro_f1": 0.6946114615027307
+ },
+ "unit_sec": 4.0,
+ "a0_test": 0.760986328125,
+ "classes": [
+  "bass",
+  "brass",
+  "flute",
+  "guitar",
+  "keyboard",
+  "mallet",
+  "organ",
+  "reed",
+  "string",
+  "synth_lead",
+  "vocal"
+ ],
+ "file": "NSynthI.pt"
+}

@@ -11,29 +11,31 @@ window.DSP = (() => {
     return ctx.decodeAudioData(arrayBuffer);
   }
 
-  // Mono at 16 kHz for the analysed window only; the destination's single channel downmixes (L + R) / 2.
-  async function toMono16k(buffer, seconds) {
-    const length = Math.ceil(SR * seconds);
-    const ctx = new OfflineAudioContext(1, length, SR);
+  // Mono at 16 kHz for the analysed window only: `length` s from `offset`, then silence up to `seconds`.
+  // The destination's single channel downmixes (L + R) / 2.
+  async function toMono16k(buffer, seconds, offset = 0, length = seconds) {
+    const ctx = new OfflineAudioContext(1, Math.ceil(SR * seconds), SR);
     const src = ctx.createBufferSource();
     src.buffer = buffer;
     src.connect(ctx.destination);
-    src.start(0);
+    src.start(0, offset, Math.min(length, seconds));
     const out = await ctx.startRendering();
     return out.getChannelData(0);
   }
 
-  // Min/max per column for drawing; channel = -1 mixes all channels.
-  function peaks(buffer, columns, channel = -1, seconds = buffer.duration) {
+  // Min/max per column for drawing; channel = -1 mixes all channels. Covers `seconds` from `offset`;
+  // columns after `keep` seconds (or past the end of the audio) stay 0 and draw as flat padding.
+  function peaks(buffer, columns, channel = -1, seconds = buffer.duration, offset = 0, keep = seconds) {
     const chans = channel < 0
       ? Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c))
       : [buffer.getChannelData(channel)];
-    const total = Math.min(buffer.length, Math.round(seconds * buffer.sampleRate));
-    const step = total / columns;
+    const sr = buffer.sampleRate, first = Math.round(offset * sr);
+    const step = (seconds * sr) / columns, stop = Math.min(buffer.length, first + Math.round(Math.min(keep, seconds) * sr));
     const out = new Float32Array(columns * 2);
     for (let i = 0; i < columns; i++) {
       let lo = 1, hi = -1;
-      const a = Math.floor(i * step), b = Math.max(a + 1, Math.floor((i + 1) * step));
+      const a = first + Math.floor(i * step), b = Math.min(stop, Math.max(a + 1, first + Math.floor((i + 1) * step)));
+      if (a >= stop) { out[2 * i] = 0; out[2 * i + 1] = 0; continue; }
       for (let s = a; s < b; s += 4) {
         let v = 0;
         for (const ch of chans) v += ch[s];

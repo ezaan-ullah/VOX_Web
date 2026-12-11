@@ -89,13 +89,17 @@ class Dashboard:
         probs, probe_ms = probe.predict(emb.embedding)
         timings["probe_ms"] = round(probe_ms, 2)
         order = np.argsort(-probs)
-        top = [{"label": probe.labels[i], "probability": round(float(probs[i]), 4)} for i in order[: task.top_k]]
+        top = [{"label": probe.labels[i], "index": int(i), "probability": round(float(probs[i]), 4)}
+               for i in order[: config.TOP_K]]
         out.update(status="ok", timings=timings, inference_ms=round(sum(timings.values()), 1), top=top,
                    scores=[round(float(p), 4) for p in probs], labels=probe.labels)
         if task.multi_label:
-            thr = task.threshold if task.threshold is not None else 0.5
-            out["threshold"] = thr
-            out["above_threshold"] = [probe.labels[i] for i in order if probs[i] >= thr]
+            if probe.thresholds is not None:
+                thr = np.asarray(probe.thresholds, dtype=np.float64)
+            else:
+                thr = np.full(len(probs), task.threshold if task.threshold is not None else 0.5)
+            out["thresholds"] = [round(float(x), 4) for x in thr]
+            out["above_threshold"] = [probe.labels[i] for i in order if probs[i] >= thr[i]]
         return out
 
 

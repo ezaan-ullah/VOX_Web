@@ -18,17 +18,17 @@
   ],
   "tasks": [
     {"code": "genre", "name": "Genre", "dataset": "GTZAN", "size_label": "10 genres", "metric": "accuracy",
-     "multi_label": false, "threshold": null, "in_demo": true, "in_music_score": true, "top_k": 5, "note": ""},
+     "multi_label": false, "threshold": null, "in_demo": true, "in_music_score": true, "note": ""},
     {"code": "tagging", "name": "Tagging", "dataset": "MagnaTagATune", "size_label": "50 tags", "metric": "mAP",
-     "multi_label": true, "threshold": 0.5, "in_demo": true, "in_music_score": true, "top_k": 10, "note": ""},
+     "multi_label": true, "threshold": 0.5, "in_demo": true, "in_music_score": true, "note": ""},
     {"code": "instrument", "name": "Instrument", "dataset": "NSynth", "size_label": "11 families", "metric": "accuracy",
-     "multi_label": false, "threshold": null, "in_demo": true, "in_music_score": true, "top_k": 3,
+     "multi_label": false, "threshold": null, "in_demo": true, "in_music_score": true,
      "note": "This probe was trained on single isolated notes from NSynth, so on a full mix the output is illustrative."},
     {"code": "pitch", "name": "Pitch", "dataset": "NSynth", "size_label": "MIDI pitch", "metric": "accuracy",
-     "multi_label": false, "threshold": null, "in_demo": true, "in_music_score": true, "top_k": 3,
+     "multi_label": false, "threshold": null, "in_demo": true, "in_music_score": true,
      "note": "This probe was trained on single isolated notes from NSynth, so on a full mix the output is illustrative."},
     {"code": "fma_small", "name": "FMA-small genre", "dataset": "FMA-small", "size_label": "8 genres", "metric": "accuracy",
-     "multi_label": false, "threshold": null, "in_demo": false, "in_music_score": false, "top_k": 3,
+     "multi_label": false, "threshold": null, "in_demo": false, "in_music_score": false,
      "note": "Reported separately: it shares its source with the pre-training data."}
   ],
   "samples": [
